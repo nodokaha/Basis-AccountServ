@@ -69,6 +69,7 @@ namespace BasisAccountServ
                         maximumFailedLogins, lockoutSeconds, sessionLifetimeMinutes,
                         maximumAccountsPerIdentity);
                     AccountServMessageHandler.Register();
+                    AccountServWebBridge.StartIfEnabled();
                     BNL.Log("[AccountServ] Account service and private DM endpoint initialized. Database: " + database);
                 }
                 finally
@@ -158,6 +159,7 @@ namespace BasisAccountServ
 
         private static void OnServerStopping()
         {
+            AccountServWebBridge.Stop();
             BNL.Log("[AccountServ] Server stopping.");
         }
     }
