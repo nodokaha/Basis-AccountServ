@@ -516,6 +516,27 @@ namespace BasisAccountServ
             }
         }
 
+        /// <summary>
+        /// Resolves the Basis identity that owns an account. Server-side flows that start
+        /// from an account name instead of an authenticated peer (such as the web upload
+        /// bridge) use this to drive the ordinary challenge flow for that identity, so web
+        /// sign-in gets the same single-use challenges, lockouts and credential upgrades
+        /// as a Basis client instead of a parallel password check.
+        /// </summary>
+        public static bool TryGetAccountOwnerUuid(string accountName, out string ownerUuid)
+        {
+            ownerUuid = null;
+            if (string.IsNullOrWhiteSpace(accountName)) return false;
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                    return false;
+                ownerUuid = account.OwnerUuid;
+                return true;
+            }
+        }
+
         private static SessionRecord NewSession(string accountName) => new SessionRecord
         {
             AccountName = accountName,
