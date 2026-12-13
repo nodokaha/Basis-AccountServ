@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using Basis.BasisUI;
 using TMPro;
@@ -16,6 +17,12 @@ namespace BasisAccountServ
         private PanelTextField passwordField;
         private PanelTextField targetUuidField;
         private PanelDropdown roleDropdown;
+
+        // Responses can arrive on a transport thread (the WebSocket transport
+        // dispatches off the main thread, unlike LiteNetLib polling), while
+        // Unity UI may only be touched from the main thread. Queue responses
+        // here and apply them in Update.
+        private readonly ConcurrentQueue<string> pendingResponses = new ConcurrentQueue<string>();
 
         internal void Build(PanelTabPage page)
         {
@@ -129,8 +136,18 @@ namespace BasisAccountServ
 
         private void OnResponse(string response)
         {
-            if (feedback != null)
-                feedback.SetDescription(response ?? string.Empty);
+            // May run on a transport thread; never touch Unity UI here.
+            pendingResponses.Enqueue(response ?? string.Empty);
+        }
+
+        private void Update()
+        {
+            string latest = null;
+            while (pendingResponses.TryDequeue(out string response))
+                latest = response;
+
+            if (latest != null && feedback != null)
+                feedback.SetDescription(latest);
         }
 
         private void ReportSendResult(bool sent)
