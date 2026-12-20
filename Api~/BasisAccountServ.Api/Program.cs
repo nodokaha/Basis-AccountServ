@@ -8,7 +8,26 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("AccountServ")
     ?? Environment.GetEnvironmentVariable("ACCOUNTSERV_DATABASE_URL");
 if (string.IsNullOrWhiteSpace(connectionString))
-    throw new InvalidOperationException("Set ConnectionStrings__AccountServ or ACCOUNTSERV_DATABASE_URL.");
+{
+    // Build the connection string from separate parts so a password containing ';' or '='
+    // cannot break (or inject into) a hand-assembled "Key=Value;..." string.
+    var host = Environment.GetEnvironmentVariable("ACCOUNTSERV_DB_HOST");
+    if (!string.IsNullOrWhiteSpace(host))
+    {
+        var parts = new NpgsqlConnectionStringBuilder
+        {
+            Host = host,
+            Port = int.TryParse(Environment.GetEnvironmentVariable("ACCOUNTSERV_DB_PORT"), out var dbPort) ? dbPort : 5432,
+            Database = Environment.GetEnvironmentVariable("ACCOUNTSERV_DB_NAME"),
+            Username = Environment.GetEnvironmentVariable("ACCOUNTSERV_DB_USER"),
+            Password = Environment.GetEnvironmentVariable("ACCOUNTSERV_DB_PASSWORD"),
+        };
+        connectionString = parts.ConnectionString;
+    }
+}
+if (string.IsNullOrWhiteSpace(connectionString))
+    throw new InvalidOperationException(
+        "Set ConnectionStrings__AccountServ, ACCOUNTSERV_DATABASE_URL, or ACCOUNTSERV_DB_HOST/PORT/NAME/USER/PASSWORD.");
 
 var didIssuer = builder.Configuration["DID_PROOF_ISSUER"]?.TrimEnd('/');
 if (!string.IsNullOrWhiteSpace(didIssuer) &&

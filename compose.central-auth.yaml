@@ -20,7 +20,13 @@ services:
     restart: unless-stopped
     environment:
       ASPNETCORE_URLS: http://+:8080
-      ConnectionStrings__AccountServ: Host=accountserv-db;Port=5432;Database=accountserv;Username=accountserv;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
+      # Passed as separate parts and assembled with NpgsqlConnectionStringBuilder, so any
+      # character is safe in POSTGRES_PASSWORD (a hand-built "Key=Value;" string is not).
+      ACCOUNTSERV_DB_HOST: accountserv-db
+      ACCOUNTSERV_DB_PORT: "5432"
+      ACCOUNTSERV_DB_NAME: accountserv
+      ACCOUNTSERV_DB_USER: accountserv
+      ACCOUNTSERV_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
       DID_PROOF_ISSUER: ${DID_PROOF_ISSUER:?Set DID_PROOF_ISSUER to the canonical HTTPS issuer URL}
     depends_on:
       accountserv-db:
