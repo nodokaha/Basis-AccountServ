@@ -19,7 +19,6 @@ namespace BasisAccountServ
         private const int SaltSize = 16;
         private const int HashSize = 32;
         private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(15);
-        private const int Pbkdf2Iterations = 210000;
 
         /// <summary>
         /// Separator between the normalized account name and the nonce in the proof input.
@@ -91,44 +90,6 @@ namespace BasisAccountServ
                 _initialized = true;
             }
         }
-
-        public static bool Register(string authenticatedUuid, string accountName, string password, out string error)
-        {
-            error = null;
-            if (!IsValidIdentity(authenticatedUuid)) { error = "A verified Basis identity is required."; return false; }
-            if (!IsValidAccountName(accountName)) { error = "Account name must be 3-24 ASCII characters (letters, digits, underscore, or hyphen)."; return false; }
-            if (password == null || password.Length < _minimumPasswordLength || password.Length > 256) { error = "Password length must be within the configured minimum and 256 characters."; return false; }
-
-            lock (Gate)
-            {
-                EnsureInitialized();
-                string key = NormalizeName(accountName);
-                if (Accounts.ContainsKey(key)) { error = "Account name is already registered."; return false; }
-                if (CountAccountsOwnedBy_NoLock(authenticatedUuid.Trim()) >= _maximumAccountsPerIdentity)
-                {
-                    error = "This Basis identity has reached the maximum number of accounts.";
-                    return false;
-                }
-
-                byte[] salt = new byte[SaltSize];
-                using (RandomNumberGenerator random = RandomNumberGenerator.Create())
-                    random.GetBytes(salt);
-                DeriveCredentialKeys(password, salt, out byte[] storedKey, out _);
-                if (!TryAddAccount_NoLock(key, new AccountRecord
-                {
-                    Name = accountName.Trim(),
-                    OwnerUuid = authenticatedUuid.Trim(),
-                    Salt = Convert.ToBase64String(salt),
-                    PasswordHash = Convert.ToBase64String(storedKey),
-                    CredentialVersion = 2,
-                    CreatedUtc = DateTime.UtcNow
-                }, out error))
-                    return false;
-                Sessions[authenticatedUuid.Trim()] = NewSession(accountName);
-                return true;
-            }
-        }
-
 
         /// <summary>
         /// Registers a client-generated SCRAM-style stored key. The password itself never crosses
@@ -352,66 +313,6 @@ namespace BasisAccountServ
             }
         }
 
-        public static bool Identify(string authenticatedUuid, string accountName, string password, out string error)
-        {
-            error = null;
-            if (!IsValidIdentity(authenticatedUuid)) { error = "A verified Basis identity is required."; return false; }
-            if (string.IsNullOrWhiteSpace(accountName) || password == null) { error = "Account name and password are required."; return false; }
-
-            lock (Gate)
-            {
-                EnsureInitialized();
-                string uuid = authenticatedUuid.Trim();
-                if (IsLocked_NoLock(uuid)) { error = "Login temporarily locked. Try again later."; return false; }
-
-                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account) ||
-                    !string.Equals(account.OwnerUuid, uuid, StringComparison.OrdinalIgnoreCase))
-                {
-                    RecordFailure_NoLock(uuid);
-                    error = "Invalid account name or password.";
-                    return false;
-                }
-
-                byte[] salt;
-                byte[] expected;
-                try
-                {
-                    salt = Convert.FromBase64String(account.Salt);
-                    expected = Convert.FromBase64String(account.PasswordHash);
-                }
-                catch
-                {
-                    error = "Stored account credentials are invalid.";
-                    return false;
-                }
-
-                byte[] actual;
-                if (account.CredentialVersion < 2)
-                    actual = DeriveHash(password, salt);
-                else
-                    DeriveCredentialKeys(password, salt, out actual, out _);
-
-                if (!CryptographicOperations.FixedTimeEquals(actual, expected))
-                {
-                    RecordFailure_NoLock(uuid);
-                    error = "Invalid account name or password.";
-                    return false;
-                }
-
-                if (account.CredentialVersion < 2)
-                {
-                    DeriveCredentialKeys(password, salt, out byte[] upgradedStoredKey, out _);
-                    account.PasswordHash = Convert.ToBase64String(upgradedStoredKey);
-                    account.CredentialVersion = 2;
-                    Save_NoLock();
-                }
-
-                Failures.Remove(uuid);
-                Sessions[uuid] = NewSession(account.Name);
-                return true;
-            }
-        }
-
         public static bool IsIdentified(string authenticatedUuid)
         {
             if (!IsValidIdentity(authenticatedUuid)) return false;
@@ -566,24 +467,6 @@ namespace BasisAccountServ
             {
                 return false;
             }
-        }
-
-        private static byte[] DeriveHash(string password, byte[] salt)
-        {
-            // The constructor form is required: BasisNetworkServer targets netstandard2.1,
-            // which does not provide the static Rfc2898DeriveBytes.Pbkdf2 method.
-            using (var derive = new Rfc2898DeriveBytes(password, salt, Pbkdf2Iterations, HashAlgorithmName.SHA256))
-                return derive.GetBytes(HashSize);
-        }
-
-        private static void DeriveCredentialKeys(string password, byte[] salt, out byte[] storedKey, out byte[] clientKey)
-        {
-            byte[] saltedPassword = DeriveHash(password, salt);
-            using (var hmac = new HMACSHA256(saltedPassword))
-                clientKey = hmac.ComputeHash(Encoding.UTF8.GetBytes("Client Key"));
-            using (SHA256 sha = SHA256.Create())
-                storedKey = sha.ComputeHash(clientKey);
-            Array.Clear(saltedPassword, 0, saltedPassword.Length);
         }
 
         private static bool IsLocked_NoLock(string uuid)

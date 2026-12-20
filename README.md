@@ -169,15 +169,16 @@ Accounts are stored in the configured database. Despite the `.db` extension the 
 
 Trusted server-side modules can use `BasisAccountServ.AccountServService`:
 
-- `Register(authenticatedUuid, accountName, password, out error)`
-- `Identify(authenticatedUuid, accountName, password, out error)`
+- `RegisterVerifier(authenticatedUuid, accountName, salt, verifier, passwordLength, out error)`
+- `BeginIdentifyChallenge(authenticatedUuid, accountName, out salt, out nonce, out error)`
+- `CompleteIdentifyChallenge(authenticatedUuid, accountName, nonce, proof, out error)`
 - `IsIdentified(authenticatedUuid)`
 - `GetIdentifiedAccount(authenticatedUuid)`
 - `Logout(authenticatedUuid)`
 - `ListAccounts()`
 - `SetOperatorRole(actorUuid, targetUuid, role, out error)`
 
-These APIs are for trusted server-side code. Network clients must use the private message endpoint. Do not expose an endpoint that trusts a client-provided UUID or accepts a plaintext password from the network.
+These APIs are for trusted server-side code. Network clients must use the private message endpoint. Do not expose an endpoint that trusts a client-provided UUID or accepts a plaintext password from the network. The server never derives or compares passwords itself, so no PBKDF2 work runs under the service lock; the earlier plaintext `Register`/`Identify` entry points were removed.
 
 ## Architecture and boundaries
 
