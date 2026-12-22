@@ -82,7 +82,8 @@ Its jobs cover different parts of the repository:
 | CI job | What it actually verifies | What it does not verify |
 |---|---|---|
 | Package metadata and configuration | Parses package/config JSON, checks required source files exist, and checks expected strings in the Unity asmdef references | C# syntax, type resolution, Unity API compatibility, or assembly compilation |
-| Compile AccountServ server module | Injects the server module source into the checked-out official Basis `developer` branch and runs `dotnet build` for `BasisNetworkServer` | Unity client code |
+| Compile AccountServ server module | Injects the server module source into the official Basis checkout pinned by `BASIS_REF` in the workflow and runs `dotnet build` for `BasisNetworkServer` | Unity client code |
+| Test AccountServ server logic | Runs the server logic tests (challenge-response, lockout, legacy credential upgrade, persistence, roles, rate limiting) against Basis stand-ins | Unity client code or a live Basis server |
 | Build central authentication API | Builds the ASP.NET Core central API with .NET 10 | Unity client code or the Basis server plugin |
 | Test Basis DID proof verification | Runs the central API's .NET unit tests | Unity client code or an in-game DID linking flow |
 
