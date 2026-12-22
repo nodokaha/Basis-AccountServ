@@ -111,6 +111,10 @@ jobs:
           asmdef = json.loads(Path("Runtime/Unity/BasisAccountServ.Unity.asmdef").read_text())
           assert "Basis Framework" in asmdef["references"]
           assert "BasisNetworkCore" in asmdef["references"]
+          # AccountServTerminal uses [Cilboxable] and UnityEngine.UI types;
+          # without these references the whole client assembly fails CS0246.
+          assert "Cilbox" in asmdef["references"]
+          assert "UnityEngine.UI" in asmdef["references"]
 
           print("Package metadata, Unity client sources, and sample config are valid.")
           PY
