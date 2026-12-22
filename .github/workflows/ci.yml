@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Basis revision the server module is verified against. Bump this pin only
+  # together with a local build of BasisNetworkServer with the AccountServ
+  # sources injected, so CI never silently tracks a moving developer branch.
+  # Verified 2026-12-22: build succeeded (netstandard2.1 + net10.0, 0 errors).
+  BASIS_REF: 12f88c2ae91f19ec59be83e0eaf9cdbcb7dbc1f5
+
 jobs:
   package-validation:
     name: Package metadata and configuration
@@ -35,7 +42,10 @@ jobs:
           assert config["security"]["maximumFailedLogins"] > 0
           assert config["security"]["lockoutSeconds"] > 0
 
-          server_config = Path("Server~/BasisNetworkServer/AccountServPackage.cs").read_text(encoding="utf-8")
+          server_config = (
+              Path("Server~/BasisNetworkServer/AccountServPackage.cs").read_text(encoding="utf-8")
+              + Path("Server~/BasisNetworkServer/AccountServWebBridge.cs").read_text(encoding="utf-8")
+          )
           environment_variables = [
               "ACCOUNTSERV_CONFIG_FILE",
               "ACCOUNTSERV_ENABLED",
@@ -44,6 +54,13 @@ jobs:
               "ACCOUNTSERV_SECURITY_MAXIMUM_FAILED_LOGINS",
               "ACCOUNTSERV_SECURITY_LOCKOUT_SECONDS",
               "ACCOUNTSERV_SECURITY_SESSION_LIFETIME_MINUTES",
+              "ACCOUNTSERV_SECURITY_MAXIMUM_ACCOUNTS_PER_IDENTITY",
+              "ACCOUNTSERV_WEB_ENABLED",
+              "ACCOUNTSERV_WEB_PORT",
+              "ACCOUNTSERV_WEB_BIND",
+              "ACCOUNTSERV_WEB_INTERNAL_SECRET",
+              "ACCOUNTSERV_WEB_TICKET_TTL_MINUTES",
+              "ACCOUNTSERV_WEB_TICKET_TTL_SECONDS",
           ]
           for name in environment_variables:
               assert name in server_config, f"Missing server environment variable support: {name}"
@@ -53,12 +70,20 @@ jobs:
               "Runtime/Unity/BasisAccountServ.Unity.asmdef",
               "Runtime/Unity/BasisAccountServWindow.cs",
               "Runtime/Unity/AccountServMenuProvider.cs",
+              "Runtime/Unity/AccountServSettingsTab.cs",
+              "Runtime/Unity/AccountServSettingsTabLifetime.cs",
+              "Runtime/Unity/AccountServTerminal.cs",
               "Runtime/Unity/AssemblyInfo.cs",
               "Tests/Editor/BasisAccountServ.Unity.Tests.asmdef",
               "Tests/Editor/AccountServMenuProviderTests.cs",
+              "Tests/Editor/AccountServSettingsTabTests.cs",
               "Server~/BasisNetworkServer/AccountServPackage.cs",
               "Server~/BasisNetworkServer/AccountServMessageHandler.cs",
               "Server~/BasisNetworkServer/AccountServService.cs",
+              "Server~/BasisNetworkServer/AccountServRateLimiter.cs",
+              "Server~/BasisNetworkServer/AccountServWebBridge.cs",
+              "Server~/BasisNetworkServer.Tests/BasisAccountServ.Server.Tests.csproj",
+              "Server~/BasisNetworkServer.Tests/AccountServServiceTests.cs",
           ]
           for name in required:
               assert Path(name).is_file(), f"Missing package source: {name}"
@@ -70,11 +95,15 @@ jobs:
               "Runtime/Unity/BasisAccountServ.Unity.asmdef.meta",
               "Runtime/Unity/BasisAccountServWindow.cs.meta",
               "Runtime/Unity/AccountServMenuProvider.cs.meta",
+              "Runtime/Unity/AccountServSettingsTab.cs.meta",
+              "Runtime/Unity/AccountServSettingsTabLifetime.cs.meta",
+              "Runtime/Unity/AccountServTerminal.cs.meta",
               "Runtime/Unity/AssemblyInfo.cs.meta",
               "Tests.meta",
               "Tests/Editor.meta",
               "Tests/Editor/BasisAccountServ.Unity.Tests.asmdef.meta",
               "Tests/Editor/AccountServMenuProviderTests.cs.meta",
+              "Tests/Editor/AccountServSettingsTabTests.cs.meta",
           ]
           for name in unity_assets:
               assert Path(name).is_file(), f"Missing Unity metadata file: {name}"
@@ -99,7 +128,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: BasisVR/Basis
-          ref: developer
+          ref: ${{ env.BASIS_REF }}
           path: Basis
 
       - name: Set up .NET SDK
@@ -118,6 +147,17 @@ jobs:
         run: |
           dotnet build "Basis Server/BasisNetworkServer/BasisNetworkServer.csproj" \
             --configuration Release
+
+  server-tests:
+    name: Test AccountServ server logic
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Run server logic tests
+        run: dotnet test Server~/BasisNetworkServer.Tests/BasisAccountServ.Server.Tests.csproj --configuration Release
 
   central-api-build:
     name: Build central authentication API
