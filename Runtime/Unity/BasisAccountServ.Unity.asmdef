@@ -5,7 +5,9 @@
     "Basis Framework",
     "BasisNetworkCore",
     "Unity.InputSystem",
-    "Unity.TextMeshPro"
+    "Unity.TextMeshPro",
+    "Cilbox",
+    "UnityEngine.UI"
   ],
   "autoReferenced": true
 }
