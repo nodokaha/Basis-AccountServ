@@ -1,6 +1,6 @@
 {
   "name": "com.nodokaha.accountserv",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "displayName": "Basis AccountServ",
   "description": "Anope-inspired account, operator, and private server messaging services for Basis.",
   "basisServer": {
