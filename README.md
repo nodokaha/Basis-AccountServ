@@ -2,10 +2,14 @@
 
 Anope-inspired account and operator services for [Basis](https://github.com/BasisVR/Basis). AccountServ adds account registration, authentication, session management, and administrator-controlled role assignment.
 
-The package consists of two parts:
+The repository contains four components:
 
-- **Basis Server module** — installed with `basispm`.
-- **Unity client module** — installed separately through Unity Package Manager (UPM).
+| Component | Location | Installed / run as |
+|---|---|---|
+| **Basis Server module** | `Server~/BasisNetworkServer` | Installed into a Basis Server checkout with `basispm` |
+| **Unity client module** | `Runtime/Unity` | Installed separately through Unity Package Manager (UPM) |
+| **Web upload bridge** | `Server~/BasisNetworkServer/AccountServWebBridge.cs` | Part of the server module; internal HTTP listener, disabled by default (see below) |
+| **Central authentication API** | `Api~/BasisAccountServ.Api` | ASP.NET Core service; foundation only, not yet a login service (see below) |
 
 AccountServ uses a dedicated private client-to-server plugin-message route. It does **not** replace, intercept, inspect, or suppress Basis' ordinary `ChatChannel`. AccountServ requests are handled by the server and replies are sent only to the requesting peer.
 
@@ -112,7 +116,7 @@ You can also use Unity Package Manager's **Add package from Git URL** and enter:
 https://github.com/nodokaha/Basis-AccountServ.git
 ```
 
-The Unity integration is provided as the separate `BasisAccountServ.Unity` assembly. It references Basis Framework, BasisNetworkCore and the Unity Input System package (Basis projects use the Input System package only, so the F8 shortcut is read through `Keyboard.current`, not the legacy `Input` class). The private plugin-message handler and the Settings tab extension are initialized before and after scene load. AccountServ registers through Basis' public `SettingsProvider.ExternalTabs` extension point and builds its controls with native Basis panel components. It does not add a separate main-menu provider button or create an IMGUI window. It is not part of the server module installed by basispm.
+The Unity integration is provided as the separate `BasisAccountServ.Unity` assembly. It references Basis Framework, BasisNetworkCore, Cilbox, UnityEngine.UI, Unity.TextMeshPro and the Unity Input System package (Basis projects use the Input System package only, so the F8 shortcut is read through `Keyboard.current`, not the legacy `Input` class). The private plugin-message handler and the Settings tab extension are initialized before and after scene load. AccountServ registers through Basis' public `SettingsProvider.ExternalTabs` extension point and builds its controls with native Basis panel components. It does not add a separate main-menu provider button or create an IMGUI window. It is not part of the server module installed by basispm.
 
 ### 4. Open the panel
 
@@ -180,6 +184,45 @@ Trusted server-side modules can use `BasisAccountServ.AccountServService`:
 
 These APIs are for trusted server-side code. Network clients must use the private message endpoint. Do not expose an endpoint that trusts a client-provided UUID or accepts a plaintext password from the network. The server never derives or compares passwords itself, so no PBKDF2 work runs under the service lock; the earlier plaintext `Register`/`Identify` entry points were removed.
 
+## Web upload bridge
+
+The server module also contains an optional internal HTTP bridge
+(`AccountServWebBridge`) that lets a trusted web dashboard register items into
+the server's default library on behalf of an authenticated AccountServ
+account. The public web face — the upload page and the file-storage relay —
+is **not** in this repository; it lives in the dashboard that calls this
+bridge. The bridge itself only has to run inside the Basis Server process,
+because it drives the AccountServ challenge state and the
+`SaveItem + BroadcastLibraryToAll` write path.
+
+It is disabled by default and configured through environment variables only:
+
+| Environment variable | Default | Description |
+|---|---:|---|
+| `ACCOUNTSERV_WEB_ENABLED` | `false` | Enables the bridge listener |
+| `ACCOUNTSERV_WEB_BIND` | `127.0.0.1` | Bind address; keep it on loopback or the private container network |
+| `ACCOUNTSERV_WEB_PORT` | `18080` | Listen port |
+| `ACCOUNTSERV_WEB_INTERNAL_SECRET` | *(none)* | Shared secret; required when enabled, the bridge refuses to start without it |
+| `ACCOUNTSERV_WEB_TICKET_TTL_MINUTES` | `15` | Upload ticket lifetime |
+| `ACCOUNTSERV_WEB_TICKET_TTL_SECONDS` | *(unset)* | Optional ticket lifetime override in seconds (takes precedence; mainly for tests) |
+
+Every request must carry the shared secret in the `X-Bridge-Secret` header
+(compared in constant time; a missing or wrong secret is a 401). The listener
+is never meant to be exposed publicly.
+
+| Endpoint | Request JSON | Result |
+|---|---|---|
+| `POST /internal/challenge` | `{ account }` | `200 { salt, nonce }` from the ordinary identify challenge |
+| `POST /internal/verify` | `{ account, nonce, proof }` | On success `200 { ticket, expiresInSeconds }`: a single-use upload ticket bound to the account |
+| `POST /internal/add` | `{ ticket, account, mode, url, bundlePassword? }` | Consumes the ticket and registers the URL through the default-library `SaveItem + BroadcastLibraryToAll` path |
+
+Authentication is settled at `/internal/verify`, before any file moves, so a
+failed sign-in never leaves an uploaded file behind in storage. The ticket
+must be unused, unexpired and bound to the same account. The URL is taken as
+given: the dashboard only passes back the URL its storage relay returned, and
+only the dashboard holds the secret, so arbitrary URLs cannot be registered
+through this route by anyone else.
+
 ## Architecture and boundaries
 
 - The server registers `com.nodokaha.accountserv.dm` as a reliable-ordered plugin message.
@@ -219,11 +262,6 @@ Before production use, open a test project using the same Basis Framework and Ba
 
 Use test accounts and a non-production server for this validation. Do not treat a successful CI run alone as proof of live network or Unity runtime compatibility.
 
-## License
-
-MIT
-
-
 ## Central authentication service
 
 The repository now includes the first deployment foundation for a shared AccountServ
@@ -234,3 +272,7 @@ deployment boundary.
 The central API foundation includes an Ed25519 DID proof-of-possession linking flow, but its authenticated-account middleware and OIDC endpoints are not yet enabled. Account registration/login and dashboard visitor sessions remain unavailable until the complete Authorization Code + PKCE flow is implemented.
 The existing Basis plugin-message flow remains operational and ordinary chat
 handling is unchanged.
+
+## License
+
+MIT
