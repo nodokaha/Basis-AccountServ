@@ -27,6 +27,21 @@ namespace BasisAccountServ
     ///          single-use upload ticket bound to the account. Authentication
     ///          is settled here, before any file moves, so a failed sign-in
     ///          never leaves an uploaded file behind in storage.
+    ///   POST /internal/verify with JSON { ..., "session": true } additionally
+    ///       returns { sessionToken, sessionExpiresInSeconds, account }: a
+    ///       reusable web session bound to the account (default 12 hours),
+    ///       so the dashboard can split sign-in from uploading. A session
+    ///       never registers anything by itself; each upload still spends a
+    ///       fresh single-use ticket minted against the session:
+    ///   POST /internal/session/ticket  JSON { sessionToken }
+    ///       -> 200 { ticket, account, expiresInSeconds } for a live
+    ///          session, 401 otherwise. The bridge secret alone cannot mint
+    ///          a ticket for an account; a proof or a live session is always
+    ///          required.
+    ///   POST /internal/session/whoami  JSON { sessionToken }
+    ///       -> 200 { account, expiresInSeconds }, 401 otherwise.
+    ///   POST /internal/session/logout  JSON { sessionToken }
+    ///       -> 200 { ok: true }; revokes the session (idempotent).
     ///   POST /internal/add        JSON { ticket, account, mode, url,
     ///                                    bundlePassword (optional) }
     ///       -> consumes the ticket (it must be unused, unexpired and bound
@@ -58,6 +73,12 @@ namespace BasisAccountServ
     ///   ACCOUNTSERV_WEB_TICKET_TTL_SECONDS  optional override of the ticket
     ///                                    lifetime in seconds (takes
     ///                                    precedence; mainly for tests)
+    ///   ACCOUNTSERV_WEB_SESSION_TTL_HOURS   web session lifetime in hours
+    ///                                    (default 12)
+    ///   ACCOUNTSERV_WEB_SESSION_TTL_SECONDS optional override of the
+    ///                                    session lifetime in seconds
+    ///                                    (takes precedence; mainly for
+    ///                                    tests)
     /// </summary>
     public static class AccountServWebBridge
     {
@@ -70,6 +91,7 @@ namespace BasisAccountServ
         private static bool _running;
         private static string _internalSecret = string.Empty;
         private static TimeSpan _ticketTtl = TimeSpan.FromMinutes(15);
+        private static TimeSpan _sessionTtl = TimeSpan.FromHours(12);
 
         /// <summary>An issued upload ticket. The dictionary key is the ticket
         /// value itself; tickets are removed when consumed or expired.</summary>
@@ -81,6 +103,22 @@ namespace BasisAccountServ
 
         private static readonly Dictionary<string, UploadTicket> Tickets =
             new Dictionary<string, UploadTicket>();
+
+        /// <summary>A web session issued after a successful verification.
+        /// The dictionary key is the session token itself; sessions live in
+        /// memory only, so a server restart signs everyone out.</summary>
+        private sealed class WebSession
+        {
+            public string Account;
+            // How this session authenticated: "password",
+            // "authentik-oidc" or "authentik-oidc+mfa". Equivalence
+            // issuance tiers scope and roles by this value.
+            public string Amr;
+            public DateTime ExpiresUtc;
+        }
+
+        private static readonly Dictionary<string, WebSession> Sessions =
+            new Dictionary<string, WebSession>();
 
         public static void StartIfEnabled()
         {
@@ -108,6 +146,8 @@ namespace BasisAccountServ
             }
 
             _ticketTtl = ReadTicketTtl();
+            _sessionTtl = ReadSessionTtl();
+            AccountServEquivalence.InitializeFromEnv();
 
             lock (Gate)
             {
@@ -128,7 +168,8 @@ namespace BasisAccountServ
             }
 
             BNL.Log("[AccountServ] Web bridge (internal) listening on http://" + bind + ":" + port +
-                    "/ (upload ticket TTL " + (long)_ticketTtl.TotalSeconds + "s).");
+                    "/ (upload ticket TTL " + (long)_ticketTtl.TotalSeconds +
+                    "s, session TTL " + (long)_sessionTtl.TotalSeconds + "s).");
             Task.Run(AcceptLoop);
         }
 
@@ -142,6 +183,7 @@ namespace BasisAccountServ
                 listener = _listener;
                 _listener = null;
                 Tickets.Clear();
+                Sessions.Clear();
             }
 
             try
@@ -192,7 +234,26 @@ namespace BasisAccountServ
                 bool isChallenge = request.HttpMethod == "POST" && path == "/internal/challenge";
                 bool isVerify = request.HttpMethod == "POST" && path == "/internal/verify";
                 bool isAdd = request.HttpMethod == "POST" && path == "/internal/add";
-                if (!isChallenge && !isVerify && !isAdd)
+                bool isSessionTicket = request.HttpMethod == "POST" && path == "/internal/session/ticket";
+                bool isSessionWhoami = request.HttpMethod == "POST" && path == "/internal/session/whoami";
+                bool isSessionLogout = request.HttpMethod == "POST" && path == "/internal/session/logout";
+                bool isEquivalence = request.HttpMethod == "POST" &&
+                    AccountServEquivalence.IsEquivalencePath(path);
+                // Public federation metadata: no secret, read-only. The
+                // dashboard re-serves these on its public face.
+                if (request.HttpMethod == "GET" && path == "/.well-known/jwks.json")
+                {
+                    WriteJson(context, 200, AccountServEquivalence.JwksJson());
+                    return;
+                }
+                if (request.HttpMethod == "GET" &&
+                    path == "/.well-known/basis-equivalence.json")
+                {
+                    WriteJson(context, 200, AccountServEquivalence.MetadataJson());
+                    return;
+                }
+                if (!isChallenge && !isVerify && !isAdd && !isEquivalence &&
+                    !isSessionTicket && !isSessionWhoami && !isSessionLogout)
                 {
                     WriteJson(context, 404, ErrorJson("Not found."));
                     return;
@@ -214,10 +275,22 @@ namespace BasisAccountServ
                     return;
                 }
 
-                if (isChallenge)
+                if (isEquivalence)
+                {
+                    int status;
+                    string body = AccountServEquivalence.Handle(path, root, out status);
+                    WriteJson(context, status, body);
+                }
+                else if (isChallenge)
                     HandleChallenge(context, root);
                 else if (isVerify)
                     HandleVerify(context, root);
+                else if (isSessionTicket)
+                    HandleSessionTicket(context, root);
+                else if (isSessionWhoami)
+                    HandleSessionWhoami(context, root);
+                else if (isSessionLogout)
+                    HandleSessionLogout(context, root);
                 else
                     HandleAdd(context, root);
             }
@@ -295,7 +368,171 @@ namespace BasisAccountServ
                 ["ticket"] = ticket,
                 ["expiresInSeconds"] = (long)_ticketTtl.TotalSeconds
             };
+
+            // Opt-in web session for the split sign-in/upload pages. The
+            // session is only ever minted here, after the proof verified;
+            // the bridge secret by itself cannot create one.
+            JsonElement sessionFlag;
+            if (root.TryGetProperty("session", out sessionFlag) &&
+                sessionFlag.ValueKind == JsonValueKind.True)
+            {
+                string sessionToken = IssueSession(account);
+                payload["sessionToken"] = sessionToken;
+                payload["sessionExpiresInSeconds"] = (long)_sessionTtl.TotalSeconds;
+                payload["account"] = account.Trim();
+                BNL.Log("[AccountServ] Web bridge: issued a web session for account '" + account.Trim() + "'.");
+            }
             WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+
+        private static void HandleSessionTicket(HttpListenerContext context, JsonElement root)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
+                return;
+            }
+
+            string ticket = IssueTicket(account);
+            var payload = new Dictionary<string, object>
+            {
+                ["ticket"] = ticket,
+                ["account"] = account,
+                ["expiresInSeconds"] = (long)_ticketTtl.TotalSeconds
+            };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static void HandleSessionWhoami(HttpListenerContext context, JsonElement root)
+        {
+            string account;
+            long remainingSeconds;
+            string amr;
+            if (!TryGetSession(GetString(root, "sessionToken"), out account, out amr, out remainingSeconds))
+            {
+                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
+                return;
+            }
+
+            var payload = new Dictionary<string, object>
+            {
+                ["account"] = account,
+                ["amr"] = amr,
+                ["expiresInSeconds"] = remainingSeconds
+            };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static void HandleSessionLogout(HttpListenerContext context, JsonElement root)
+        {
+            string sessionToken = GetString(root, "sessionToken");
+            if (!string.IsNullOrWhiteSpace(sessionToken))
+            {
+                lock (Gate) Sessions.Remove(sessionToken);
+            }
+            var payload = new Dictionary<string, object> { ["ok"] = true };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        internal static long SessionTtlSecondsInternal
+        {
+            get { return (long)_sessionTtl.TotalSeconds; }
+        }
+
+        internal static string IssueSessionInternal(string account, string amr)
+        {
+            return IssueSession(account, amr);
+        }
+
+        internal static bool TryGetSessionInternal(string sessionToken,
+            out string account, out string amr)
+        {
+            long remainingSeconds;
+            return TryGetSession(sessionToken, out account, out amr,
+                out remainingSeconds);
+        }
+
+        private static string IssueSession(string account)
+        {
+            return IssueSession(account, "password");
+        }
+
+        private static string IssueSession(string account, string amr)
+        {
+            byte[] random = new byte[32];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
+                rng.GetBytes(random);
+            string sessionToken = Convert.ToBase64String(random);
+
+            lock (Gate)
+            {
+                PruneSessionsLocked();
+                Sessions[sessionToken] = new WebSession
+                {
+                    Account = account.Trim(),
+                    Amr = string.IsNullOrEmpty(amr) ? "password" : amr,
+                    ExpiresUtc = DateTime.UtcNow.Add(_sessionTtl)
+                };
+            }
+            return sessionToken;
+        }
+
+        private static bool TryGetSessionAccount(string sessionToken, out string account)
+        {
+            long remainingSeconds;
+            string amr;
+            return TryGetSession(sessionToken, out account, out amr, out remainingSeconds);
+        }
+
+        private static bool TryGetSession(string sessionToken, out string account,
+            out string amr, out long remainingSeconds)
+        {
+            account = null;
+            amr = null;
+            remainingSeconds = 0;
+            if (string.IsNullOrWhiteSpace(sessionToken))
+                return false;
+            lock (Gate)
+            {
+                WebSession record;
+                if (!Sessions.TryGetValue(sessionToken, out record))
+                    return false;
+                double remaining = (record.ExpiresUtc - DateTime.UtcNow).TotalSeconds;
+                if (remaining <= 0)
+                {
+                    Sessions.Remove(sessionToken);
+                    return false;
+                }
+                account = record.Account;
+                amr = record.Amr;
+                remainingSeconds = (long)remaining;
+                return true;
+            }
+        }
+
+        private static void PruneSessionsLocked()
+        {
+            DateTime now = DateTime.UtcNow;
+            var expired = new List<string>();
+            foreach (KeyValuePair<string, WebSession> entry in Sessions)
+            {
+                if (entry.Value.ExpiresUtc <= now)
+                    expired.Add(entry.Key);
+            }
+            foreach (string key in expired)
+                Sessions.Remove(key);
+        }
+
+        private static TimeSpan ReadSessionTtl()
+        {
+            int seconds = ReadInt("ACCOUNTSERV_WEB_SESSION_TTL_SECONDS", 0);
+            if (seconds > 0)
+                return TimeSpan.FromSeconds(seconds);
+            int hours = ReadInt("ACCOUNTSERV_WEB_SESSION_TTL_HOURS", 12);
+            if (hours <= 0) hours = 12;
+            return TimeSpan.FromHours(hours);
         }
 
         private static void HandleAdd(HttpListenerContext context, JsonElement root)
