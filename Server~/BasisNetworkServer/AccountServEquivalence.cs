@@ -177,7 +177,7 @@ namespace BasisAccountServ
                 }
                 else
                 {
-                    _signingSeed = RandomNumberGenerator.GetBytes(32);
+                    _signingSeed = RandomBytes(32);
                     BNL.Log("[AccountServ] Equivalence: no signing seed configured; " +
                             "using an ephemeral prototype key (credentials die on restart).");
                 }
@@ -570,7 +570,7 @@ namespace BasisAccountServ
                 status = 401;
                 return Error(error);
             }
-            string nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+            string nonce = Base64UrlEncode(RandomBytes(32));
             lock (Gate)
             {
                 PruneLocked();
@@ -1225,7 +1225,7 @@ namespace BasisAccountServ
         private static string NewCode()
         {
             const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-            byte[] bytes = RandomNumberGenerator.GetBytes(8);
+            byte[] bytes = RandomBytes(8);
             var sb = new StringBuilder(9);
             for (int i = 0; i < 8; i++)
             {
@@ -1337,6 +1337,16 @@ namespace BasisAccountServ
         {
             return JsonSerializer.Serialize(
                 new Dictionary<string, object> { ["error"] = message });
+        }
+
+        // RandomNumberGenerator.GetBytes(int) is not in netstandard2.1,
+        // which BasisNetworkServer also targets; use the instance API.
+        private static byte[] RandomBytes(int count)
+        {
+            byte[] bytes = new byte[count];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
+                rng.GetBytes(bytes);
+            return bytes;
         }
 
         internal static string Base64UrlEncode(byte[] bytes)
