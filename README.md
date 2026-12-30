@@ -9,7 +9,7 @@ The repository contains four components:
 | **Basis Server module** | `Server~/BasisNetworkServer` | Installed into a Basis Server checkout with `basispm` |
 | **Unity client module** | `Runtime/Unity` | Installed separately through Unity Package Manager (UPM) |
 | **Web bridge** | `Server~/BasisNetworkServer/AccountServWebBridge.cs`, `AccountServEquivalence.cs` | Part of the server module; internal HTTP listener, disabled by default. Web sessions, default-library upload tickets, equivalence credentials, and Authentik (OIDC) account linking (see below) |
-| **Central authentication API** | `Api~/BasisAccountServ.Api` | ASP.NET Core service; foundation only, not yet a login service (see below) |
+| **Central authentication API** | `Api~/BasisAccountServ.Api` | ASP.NET Core service; provides DID proof-of-possession linking, not account sign-in (see below) |
 
 AccountServ uses a dedicated private client-to-server plugin-message route. It does **not** replace, intercept, inspect, or suppress Basis' ordinary `ChatChannel`. AccountServ requests are handled by the server and replies are sent only to the requesting peer.
 
@@ -23,7 +23,7 @@ AccountServ uses a dedicated private client-to-server plugin-message route. It d
 - Assign `admin`, `moderator`, or `none` roles through Basis' existing permission groups
 - Web sign-in sessions for a trusted dashboard (12 hours by default), separated from default-library upload
 - Equivalence credentials: a signed JWT (EdDSA, 12 hours) asserting that another DID is equivalent to an account, issued only after approval on the web dashboard, presented with DID proof of possession; federated verification through a manually maintained trust list and shadow accounts
-- Authentik (OIDC) account linking: ID tokens are verified server-side against the IdP JWKS; one Authentik subject per account. A live Authentik connection is not yet verified in production
+- Authentik (OIDC) account linking: ID tokens are verified server-side against the IdP JWKS; one Authentik subject per account. Verify the Authentik connection in your own deployment before relying on it
 - Native **Basis Settings > AccountServ** tab for account registration, authentication, session management, and operator role management; **F8** opens the same Settings tab
 - Ordinary public chat remains unchanged
 
@@ -300,7 +300,7 @@ per account, established with a short-lived code plus dashboard approval;
 unlinking revokes all credentials issued through that link. If Authentik
 is down, world entry and chat continue; only new web sign-ins and new
 credential issuance stop. A live Authentik connection (provider
-registration, redirect URI match, MFA claim shape) is not yet verified.
+registration, redirect URI match, MFA claim shape) must be verified in your own deployment.
 
 | Endpoint | Purpose |
 |---|---|
@@ -338,7 +338,7 @@ Its checks are split as follows:
 - **Unity client tests:** `Tests/Editor/AccountServSettingsTabTests.cs` contains EditMode tests for registration into `SettingsProvider.ExternalTabs` and duplicate prevention. Run these with Unity Test Runner in a compatible Basis Unity project; the current GitHub Actions workflow does not execute Unity Editor tests. The actual `PanelButton` prefab instantiation and in-client visibility still require a compatible Unity runtime check.
 - **Test AccountServ server logic:** `Server~/BasisNetworkServer.Tests` compiles `AccountServService.cs` and the rate limiter together with small stand-ins for Basis' logger and permission manager, and covers the challenge-response round trip, replay and lockout, the account policy, legacy credential upgrade, persistence across restarts and role management. CI runs it with `dotnet test Server~/BasisNetworkServer.Tests/BasisAccountServ.Server.Tests.csproj --configuration Release`.
 - **Compile AccountServ server module:** injects the server source into the official Basis checkout pinned by `BASIS_REF` in `.github/workflows/ci.yml` and runs `dotnet build` on `BasisNetworkServer`. The pin is bumped only together with a verified local build, so CI does not silently track the moving `developer` branch.
-- **Web bridge end-to-end (internal harness):** login/upload separation (18 cases) and equivalence credentials with an Authentik stub (35 cases) pass against the real bridge with Basis type stand-ins and a storage stub. A live Authentik connection, real-browser operation, and in-server identified/role reflection are not yet verified.
+- **Web bridge end-to-end (internal harness):** login/upload separation (18 cases) and equivalence credentials with an Authentik stub (35 cases) pass against the real bridge with Basis type stand-ins and a storage stub. Verify a live Authentik connection, real-browser operation, and in-server identified/role reflection in your own deployment.
 - **Build central authentication API:** builds the ASP.NET Core API with .NET 10.
 - **Test Basis DID proof verification:** runs the central API's .NET unit tests.
 
@@ -359,14 +359,19 @@ Use test accounts and a non-production server for this validation. Do not treat 
 
 ## Central authentication service
 
-The repository now includes the first deployment foundation for a shared AccountServ
-identity service. See [Central authentication architecture](docs/central-auth.md)
-for the API service, PostgreSQL identity schema, server-scoped role model, and
+The central authentication API is a shared AccountServ identity service. See
+[Central authentication architecture](docs/central-auth.md) for the API
+service, PostgreSQL identity schema, server-scoped role model, and
 deployment boundary.
 
-The central API foundation includes an Ed25519 DID proof-of-possession linking flow, but its authenticated-account middleware and OIDC endpoints are not yet enabled. Central account registration/login remains unavailable until the complete Authorization Code + PKCE flow is implemented.
+The central API provides an Ed25519 DID proof-of-possession linking flow.
+It does not provide central account registration or sign-in; use the
+server module's plugin-message flow for account sign-in.
 
-This is separate from the Authentik integration in the web bridge above: that prototype verifies Authentik ID tokens inside the server module for dashboard sign-in and equivalence credentials, and does not use the central API. The central API remains a foundation for a possible future shared identity service.
+This is separate from the Authentik integration in the web bridge above:
+that integration verifies Authentik ID tokens inside the server module
+for dashboard sign-in and equivalence credentials, and does not use the
+central API.
 The existing Basis plugin-message flow remains operational and ordinary chat
 handling is unchanged.
 
