@@ -114,6 +114,7 @@ namespace BasisAccountServ
             "/internal/notifications/list",
             "/internal/notifications/read",
             "/internal/profile/get",
+            "/internal/profile/public",
             "/internal/profile/update",
             "/internal/blocks/list",
             "/internal/blocks/add",
@@ -674,6 +675,8 @@ namespace BasisAccountServ
                     return HandleNotificationRead(root, out status);
                 case "/internal/profile/get":
                     return HandleProfileGet(root, out status);
+                case "/internal/profile/public":
+                    return HandleProfilePublic(root, out status);
                 case "/internal/profile/update":
                     return HandleProfileUpdate(root, out status);
                 case "/internal/blocks/list":
@@ -1182,7 +1185,8 @@ namespace BasisAccountServ
                 ["account"] = profile.Account,
                 ["displayName"] = profile.DisplayName,
                 ["bio"] = profile.Bio,
-                ["avatarName"] = profile.AvatarName
+                ["avatarName"] = profile.AvatarName,
+                ["visibility"] = profile.Visibility
             };
         }
 
@@ -1214,21 +1218,70 @@ namespace BasisAccountServ
                 status = 403;
                 return ErrorJson("This profile is not visible.");
             }
-            bool visible = string.Equals(viewer, canonicalTarget,
-                    StringComparison.OrdinalIgnoreCase) ||
-                AccountServService.ListFriends(viewer).Any(f =>
+            AccountProfile profile;
+            if (!AccountServService.TryGetProfile(canonicalTarget, out profile))
+            {
+                status = 403;
+                return ErrorJson("This profile is not visible.");
+            }
+            bool isSelf = string.Equals(viewer, canonicalTarget,
+                StringComparison.OrdinalIgnoreCase);
+            bool isFriend = AccountServService.ListFriends(viewer).Any(f =>
                     string.Equals(f, canonicalTarget, StringComparison.OrdinalIgnoreCase)) ||
                 AccountServService.ListFriends(canonicalTarget).Any(f =>
                     string.Equals(f, viewer, StringComparison.OrdinalIgnoreCase));
-            AccountProfile profile;
-            if (!visible ||
-                !AccountServService.TryGetProfile(canonicalTarget, out profile))
+            bool visible = isSelf || profile.Visibility == "public" ||
+                (profile.Visibility == "friends" && isFriend);
+            if (!visible || (!isSelf && AccountServService.IsBlockedBetween(viewer, canonicalTarget)))
             {
                 status = 403;
                 return ErrorJson("This profile is not visible.");
             }
             status = 200;
             return JsonSerializer.Serialize(ProfilePayload(profile));
+        }
+
+        private static string HandleProfilePublic(JsonElement root, out int status)
+        {
+            string target = GetString(root, "account");
+            string canonicalTarget;
+            if (string.IsNullOrWhiteSpace(target) ||
+                !AccountServService.TryGetCanonicalAccountName(target.Trim(), out canonicalTarget))
+            {
+                status = 404;
+                return ErrorJson("This profile is not visible.");
+            }
+            AccountProfile profile;
+            if (!AccountServService.TryGetProfile(canonicalTarget, out profile))
+            {
+                status = 404;
+                return ErrorJson("This profile is not visible.");
+            }
+            string viewer = null;
+            string sessionAccount;
+            if (TryGetSessionAccount(GetString(root, "sessionToken"), out sessionAccount))
+                viewer = CanonicalAccount(sessionAccount);
+            bool loggedIn = viewer != null;
+            bool isSelf = loggedIn && string.Equals(viewer, canonicalTarget,
+                StringComparison.OrdinalIgnoreCase);
+            bool isFriend = loggedIn && (AccountServService.ListFriends(viewer).Any(f =>
+                    string.Equals(f, canonicalTarget, StringComparison.OrdinalIgnoreCase)) ||
+                AccountServService.ListFriends(canonicalTarget).Any(f =>
+                    string.Equals(f, viewer, StringComparison.OrdinalIgnoreCase)));
+            bool visible = isSelf || profile.Visibility == "public" ||
+                (profile.Visibility == "friends" && isFriend);
+            if (!visible || (loggedIn && !isSelf &&
+                AccountServService.IsBlockedBetween(viewer, canonicalTarget)))
+            {
+                status = 404;
+                return ErrorJson("This profile is not visible.");
+            }
+            Dictionary<string, object> payload = ProfilePayload(profile);
+            payload["loggedIn"] = loggedIn;
+            payload["isSelf"] = isSelf;
+            payload["isFriend"] = isFriend;
+            status = 200;
+            return JsonSerializer.Serialize(payload);
         }
 
         private static bool TryGetOptionalText(JsonElement root, string name,
@@ -1266,16 +1319,28 @@ namespace BasisAccountServ
             string displayName;
             string bio;
             string avatarName;
+            string visibility;
             if (!TryGetOptionalText(root, "displayName", current.DisplayName, out displayName) ||
                 !TryGetOptionalText(root, "bio", current.Bio, out bio) ||
-                !TryGetOptionalText(root, "avatarName", current.AvatarName, out avatarName))
+                !TryGetOptionalText(root, "avatarName", current.AvatarName, out avatarName) ||
+                !TryGetOptionalText(root, "visibility", current.Visibility, out visibility))
             {
                 status = 400;
-                return ErrorJson("displayName, bio and avatarName must be text.");
+                return ErrorJson("displayName, bio, avatarName and visibility must be text.");
+            }
+            string normalizedVisibility =
+                AccountServService.NormalizeProfileVisibility(visibility);
+            if (!string.Equals(normalizedVisibility, (visibility ?? string.Empty).Trim(),
+                    StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals((visibility ?? string.Empty).Trim(), "friends",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                status = 400;
+                return ErrorJson("visibility must be public, friends or private.");
             }
             string error;
             if (!AccountServService.UpdateProfile(account, displayName, bio,
-                    avatarName, out error))
+                    avatarName, normalizedVisibility, out error))
             {
                 status = 400;
                 return ErrorJson(error ?? "Request failed.");

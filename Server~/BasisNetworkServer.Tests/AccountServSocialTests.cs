@@ -238,6 +238,87 @@ namespace BasisAccountServ.Server.Tests
         }
 
         [Fact]
+        public void PublicProfileRespectsVisibility()
+        {
+            Handle("/internal/profile/update",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _aliceSession,
+                    ["displayName"] = "Alice",
+                    ["visibility"] = "public",
+                }, out int status);
+            Assert.Equal(200, status);
+
+            JsonElement anonymous = Handle("/internal/profile/public",
+                new Dictionary<string, object> { ["account"] = "alice_01" },
+                out status);
+            Assert.Equal(200, status);
+            Assert.Equal("Alice", anonymous.GetProperty("displayName").GetString());
+            Assert.False(anonymous.GetProperty("loggedIn").GetBoolean());
+
+            JsonElement carolView = Handle("/internal/profile/public",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _carolSession,
+                    ["account"] = "alice_01",
+                }, out status);
+            Assert.Equal(200, status);
+            Assert.True(carolView.GetProperty("loggedIn").GetBoolean());
+            Assert.False(carolView.GetProperty("isFriend").GetBoolean());
+
+            Handle("/internal/profile/update",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _aliceSession,
+                    ["visibility"] = "friends",
+                }, out status);
+            Assert.Equal(200, status);
+            Handle("/internal/profile/public",
+                new Dictionary<string, object> { ["account"] = "alice_01" },
+                out status);
+            Assert.Equal(404, status);
+            JsonElement bobView = Handle("/internal/profile/public",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _bobSession,
+                    ["account"] = "alice_01",
+                }, out status);
+            Assert.Equal(200, status);
+            Assert.True(bobView.GetProperty("isFriend").GetBoolean());
+
+            Handle("/internal/profile/update",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _aliceSession,
+                    ["visibility"] = "private",
+                }, out status);
+            Assert.Equal(200, status);
+            Handle("/internal/profile/public",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _bobSession,
+                    ["account"] = "alice_01",
+                }, out status);
+            Assert.Equal(404, status);
+            JsonElement ownView = Handle("/internal/profile/public",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _aliceSession,
+                    ["account"] = "alice_01",
+                }, out status);
+            Assert.Equal(200, status);
+            Assert.True(ownView.GetProperty("isSelf").GetBoolean());
+
+            Handle("/internal/profile/update",
+                new Dictionary<string, object>
+                {
+                    ["sessionToken"] = _aliceSession,
+                    ["visibility"] = "everyone",
+                }, out status);
+            Assert.Equal(400, status);
+        }
+
+        [Fact]
         public void BlockExcludesPresenceInviteAndFriendAdd()
         {
             JsonElement presence = Handle("/internal/friends/presence-targets",
