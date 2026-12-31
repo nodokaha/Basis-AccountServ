@@ -37,6 +37,11 @@ namespace BasisAccountServ
             new Dictionary<string, ChallengeRecord>(StringComparer.OrdinalIgnoreCase);
 
         private static string _databasePath = "config/accountserv.db";
+
+        internal static string DatabasePath
+        {
+            get { return _databasePath; }
+        }
         private static int _minimumPasswordLength = 12;
         private static int _maximumFailedLogins = 5;
         private static int _lockoutSeconds = 300;

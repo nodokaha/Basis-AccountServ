@@ -22,5 +22,7 @@
   <ItemGroup>
     <Compile Include="../BasisNetworkServer/AccountServService.cs" />
     <Compile Include="../BasisNetworkServer/AccountServRateLimiter.cs" />
+    <Compile Include="../BasisNetworkServer/AccountServEquivalence.cs" />
+    <Compile Include="../BasisNetworkServer/AccountServWebBridge.cs" />
   </ItemGroup>
 </Project>

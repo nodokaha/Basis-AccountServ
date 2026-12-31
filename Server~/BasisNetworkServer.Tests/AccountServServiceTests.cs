@@ -13,6 +13,7 @@ namespace BasisAccountServ.Server.Tests
     /// The service is a static class with global state, so every test re-Initializes it against a
     /// fresh temporary database. All tests live in one class so xunit runs them serially.
     /// </summary>
+    [Collection("AccountServSerial")]
     public sealed class AccountServServiceTests : IDisposable
     {
         private const string Alice = "did:key:z6MkAliceAliceAliceAliceAliceAliceAliceAlice1";

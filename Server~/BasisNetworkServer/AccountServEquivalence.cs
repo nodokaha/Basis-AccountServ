@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -48,16 +50,27 @@ namespace BasisAccountServ
     /// the server package has no Ed25519 dependency yet; it is slow
     /// (BigInteger) but only runs at issuance/presentation, not per packet.
     /// A production pass should swap in a vetted library behind the same
-    /// surface. Audit entries are kept in memory with a 90 day retention
-    /// shape; persistence is a production-pass item.
+    /// surface. The link ledger, issued/revoked records, shadow accounts
+    /// and audit entries (90 day retention) are stored in a JSON state
+    /// file next to the account database and reloaded at startup, so they
+    /// survive a server restart. Approval/link requests and presentation
+    /// challenges are short-lived and stay in memory only.
     ///
     /// Configuration (environment variables only):
     ///   ACCOUNTSERV_EQUIV_ISSUER        iss URL (default
     ///                                   https://sankaku-dash.marusankakusikakuonline.com)
     ///   ACCOUNTSERV_EQUIV_AUDIENCE      own audience id (default sankaku)
     ///   ACCOUNTSERV_EQUIV_SIGNING_SEED  base64 32-byte Ed25519 seed.
-    ///                                   Unset = ephemeral prototype key
-    ///                                   (credentials die on restart).
+    ///                                   Unset = a seed is generated once
+    ///                                   and stored in the signing key
+    ///                                   file below, then reused.
+    ///   ACCOUNTSERV_EQUIV_STATE_PATH    ledger/audit state file
+    ///                                   (default accountserv-equiv.json
+    ///                                   next to the account database).
+    ///   ACCOUNTSERV_EQUIV_SIGNING_KEY_PATH
+    ///                                   generated-seed file (default
+    ///                                   accountserv-equiv-signing.key
+    ///                                   next to the account database).
     ///   ACCOUNTSERV_EQUIV_PREVIOUS_SEED / _PREVIOUS_UNTIL_UNIX
     ///                                   previous key kept verifiable during
     ///                                   the 7 day rotation overlap.
@@ -97,6 +110,7 @@ namespace BasisAccountServ
         private static string _previousKid;
         private static long _previousUntilUnix;
         private static bool _initialized;
+        private static string _statePath;
 
         private sealed class ApprovalRequest
         {
@@ -167,9 +181,10 @@ namespace BasisAccountServ
             lock (Gate)
             {
                 if (_initialized) return;
-                _initialized = true;
                 _issuer = Env("ACCOUNTSERV_EQUIV_ISSUER") ?? _issuer;
                 _audience = Env("ACCOUNTSERV_EQUIV_AUDIENCE") ?? _audience;
+                _statePath = AccountServStateFile.ResolvePath(
+                    "ACCOUNTSERV_EQUIV_STATE_PATH", "accountserv-equiv.json");
                 string seed = Env("ACCOUNTSERV_EQUIV_SIGNING_SEED");
                 if (!string.IsNullOrEmpty(seed))
                 {
@@ -177,9 +192,7 @@ namespace BasisAccountServ
                 }
                 else
                 {
-                    _signingSeed = RandomBytes(32);
-                    BNL.Log("[AccountServ] Equivalence: no signing seed configured; " +
-                            "using an ephemeral prototype key (credentials die on restart).");
+                    _signingSeed = LoadOrCreateSigningSeedLocked();
                 }
                 _publicKey = Ed25519.PublicKeyFromSeed(_signingSeed);
                 _kid = Fingerprint(_publicKey);
@@ -196,6 +209,9 @@ namespace BasisAccountServ
                 _oidcJwksUrl = Env("ACCOUNTSERV_OIDC_JWKS_URL");
                 _oidcJwksJson = Env("ACCOUNTSERV_OIDC_JWKS_JSON");
                 LoadTrust(Env("ACCOUNTSERV_EQUIV_TRUST_JSON"));
+                LoadStateLocked();
+                PruneLocked();
+                _initialized = true;
                 BNL.Log("[AccountServ] Equivalence ready: iss=" + _issuer +
                         " aud=" + _audience + " trustedIssuers=" + Trust.Count + ".");
             }
@@ -1279,6 +1295,213 @@ namespace BasisAccountServ
                 AtUtc = DateTime.UtcNow, Kind = kind,
                 Account = account, Detail = detail, Jti = jti,
             });
+            SaveStateLocked();
+        }
+
+
+        private sealed class PersistedState
+        {
+            public int Version { get; set; }
+            public List<PersistedLink> Links { get; set; } = new List<PersistedLink>();
+            public List<PersistedIssued> Issued { get; set; } = new List<PersistedIssued>();
+            public List<string> Revoked { get; set; } = new List<string>();
+            public List<PersistedShadow> Shadows { get; set; } = new List<PersistedShadow>();
+            public List<PersistedAudit> Audit { get; set; } = new List<PersistedAudit>();
+        }
+        private sealed class PersistedLink
+        {
+            public string Subject { get; set; }
+            public string Account { get; set; }
+        }
+        private sealed class PersistedIssued
+        {
+            public string Jti { get; set; }
+            public string Account { get; set; }
+            public string Amr { get; set; }
+            public long ExpUnix { get; set; }
+        }
+        private sealed class PersistedShadow
+        {
+            public string Iss { get; set; }
+            public string Account { get; set; }
+            public string DisplayName { get; set; }
+            public DateTime CreatedUtc { get; set; }
+            public DateTime LastSeenUtc { get; set; }
+        }
+        private sealed class PersistedAudit
+        {
+            public DateTime AtUtc { get; set; }
+            public string Kind { get; set; }
+            public string Account { get; set; }
+            public string Detail { get; set; }
+            public string Jti { get; set; }
+        }
+
+        private static void LoadStateLocked()
+        {
+            if (_statePath == null || !File.Exists(_statePath)) return;
+            try
+            {
+                PersistedState state = JsonSerializer.Deserialize<PersistedState>(
+                    File.ReadAllText(_statePath));
+                if (state == null) return;
+                if (state.Links != null)
+                    foreach (PersistedLink link in state.Links)
+                    {
+                        if (string.IsNullOrEmpty(link.Subject) ||
+                            string.IsNullOrEmpty(link.Account)) continue;
+                        SubjectToAccount[link.Subject] = link.Account;
+                        AccountToSubject[link.Account] = link.Subject;
+                    }
+                if (state.Issued != null)
+                    foreach (PersistedIssued rec in state.Issued)
+                    {
+                        if (string.IsNullOrEmpty(rec.Jti)) continue;
+                        Issued[rec.Jti] = new IssuedRecord
+                        {
+                            Jti = rec.Jti, Account = rec.Account,
+                            Amr = rec.Amr ?? "", ExpUnix = rec.ExpUnix,
+                        };
+                    }
+                if (state.Revoked != null)
+                    foreach (string jti in state.Revoked)
+                        if (!string.IsNullOrEmpty(jti)) Revoked.Add(jti);
+                if (state.Shadows != null)
+                    foreach (PersistedShadow shadow in state.Shadows)
+                    {
+                        if (string.IsNullOrEmpty(shadow.Iss) ||
+                            string.IsNullOrEmpty(shadow.Account)) continue;
+                        Shadows[shadow.Iss + "|" + shadow.Account.ToLowerInvariant()] =
+                            new ShadowAccount
+                            {
+                                Iss = shadow.Iss, Account = shadow.Account,
+                                DisplayName = shadow.DisplayName,
+                                CreatedUtc = shadow.CreatedUtc,
+                                LastSeenUtc = shadow.LastSeenUtc,
+                            };
+                    }
+                if (state.Audit != null)
+                    foreach (PersistedAudit entry in state.Audit)
+                        Audit.Add(new AuditEntry
+                        {
+                            AtUtc = entry.AtUtc, Kind = entry.Kind,
+                            Account = entry.Account, Detail = entry.Detail,
+                            Jti = entry.Jti,
+                        });
+                BNL.Log("[AccountServ] Equivalence: loaded " + SubjectToAccount.Count +
+                        " link(s), " + Issued.Count + " issued record(s), " +
+                        Revoked.Count + " revocation(s) from " + _statePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved = AccountServStateFile.PreserveBroken(_statePath);
+                BNL.LogError("[AccountServ] Equivalence: state file " + _statePath +
+                             " could not be loaded (" + ex.Message +
+                             "); starting with an empty ledger." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " + preserved + "."));
+            }
+        }
+
+        private static void SaveStateLocked()
+        {
+            if (_statePath == null) return;
+            try
+            {
+                var state = new PersistedState { Version = 1 };
+                foreach (KeyValuePair<string, string> link in SubjectToAccount)
+                    state.Links.Add(new PersistedLink
+                    { Subject = link.Key, Account = link.Value });
+                foreach (IssuedRecord rec in Issued.Values)
+                    state.Issued.Add(new PersistedIssued
+                    {
+                        Jti = rec.Jti, Account = rec.Account,
+                        Amr = rec.Amr, ExpUnix = rec.ExpUnix,
+                    });
+                state.Revoked.AddRange(Revoked);
+                foreach (ShadowAccount shadow in Shadows.Values)
+                    state.Shadows.Add(new PersistedShadow
+                    {
+                        Iss = shadow.Iss, Account = shadow.Account,
+                        DisplayName = shadow.DisplayName,
+                        CreatedUtc = shadow.CreatedUtc,
+                        LastSeenUtc = shadow.LastSeenUtc,
+                    });
+                foreach (AuditEntry entry in Audit)
+                    state.Audit.Add(new PersistedAudit
+                    {
+                        AtUtc = entry.AtUtc, Kind = entry.Kind,
+                        Account = entry.Account, Detail = entry.Detail,
+                        Jti = entry.Jti,
+                    });
+                AccountServStateFile.WriteAtomic(_statePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Equivalence: state file " + _statePath +
+                             " could not be saved: " + ex.Message);
+            }
+        }
+
+        private static byte[] LoadOrCreateSigningSeedLocked()
+        {
+            string keyPath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_EQUIV_SIGNING_KEY_PATH",
+                "accountserv-equiv-signing.key");
+            if (File.Exists(keyPath))
+            {
+                byte[] existing = null;
+                try
+                {
+                    existing = Convert.FromBase64String(
+                        File.ReadAllText(keyPath).Trim());
+                }
+                catch { existing = null; }
+                if (existing == null || existing.Length != 32)
+                    throw new InvalidOperationException(
+                        "Equivalence signing key file " + keyPath +
+                        " does not contain a base64 32-byte seed. " +
+                        "Fix or remove the file; refusing to silently rotate the key.");
+                return existing;
+            }
+            byte[] seed = RandomBytes(32);
+            AccountServStateFile.WriteAtomic(keyPath,
+                Convert.ToBase64String(seed) + "\n");
+            BNL.Log("[AccountServ] Equivalence: generated a signing seed and " +
+                    "stored it in " + keyPath + ". Back this file up with the " +
+                    "account database; losing it invalidates issued credentials.");
+            return seed;
+        }
+
+        internal static void ResetStateForTests()
+        {
+            lock (Gate)
+            {
+                Requests.Clear();
+                LinkRequests.Clear();
+                SubjectToAccount.Clear();
+                AccountToSubject.Clear();
+                Issued.Clear();
+                Revoked.Clear();
+                Challenges.Clear();
+                Shadows.Clear();
+                Trust.Clear();
+                Audit.Clear();
+                RequestRate.Clear();
+                _signingSeed = null;
+                _publicKey = null;
+                _kid = null;
+                _previousPublicKey = null;
+                _previousKid = null;
+                _previousUntilUnix = 0;
+                _statePath = null;
+                _oidcJwksCache = null;
+                _oidcJwksCacheExpiresUtc = DateTime.MinValue;
+                _initialized = false;
+            }
         }
 
         private static void PruneLocked()
@@ -1411,6 +1634,71 @@ namespace BasisAccountServ
             foreach (byte b in bytes)
                 if (result.Count > leading || b != 0) result.Add(b);
             return result.ToArray();
+        }
+    }
+
+
+    internal static class AccountServStateFile
+    {
+        public static string ResolvePath(string environmentName, string fileName)
+        {
+            string configured = Environment.GetEnvironmentVariable(environmentName);
+            if (!string.IsNullOrWhiteSpace(configured))
+                return configured.Trim();
+            string database = AccountServService.DatabasePath;
+            string directory = string.IsNullOrEmpty(database)
+                ? null
+                : Path.GetDirectoryName(database);
+            return string.IsNullOrEmpty(directory)
+                ? Path.Combine("config", fileName)
+                : Path.Combine(directory, fileName);
+        }
+
+        public static void WriteAtomic(string path, string contents)
+        {
+            string directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory))
+                Directory.CreateDirectory(directory);
+            string temporaryPath = path + ".tmp";
+            using (var stream = new FileStream(temporaryPath, FileMode.Create,
+                       FileAccess.Write, FileShare.None))
+            {
+                byte[] bytes = new UTF8Encoding(false).GetBytes(contents);
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+            RestrictPermissions(temporaryPath);
+            if (File.Exists(path))
+                File.Replace(temporaryPath, path, null);
+            else
+                File.Move(temporaryPath, path);
+        }
+
+        public static string PreserveBroken(string path)
+        {
+            try
+            {
+                string preserved = path + ".broken-" +
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if (File.Exists(preserved)) return null;
+                File.Move(path, preserved);
+                return preserved;
+            }
+            catch { return null; }
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int chmod(string path, int mode);
+
+        private static void RestrictPermissions(string path)
+        {
+            try
+            {
+                if (Environment.OSVersion.Platform == PlatformID.Unix ||
+                    Environment.OSVersion.Platform == PlatformID.MacOSX)
+                    chmod(path, 0x180);
+            }
+            catch { }
         }
     }
 

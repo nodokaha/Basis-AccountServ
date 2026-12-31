@@ -218,7 +218,10 @@ It is disabled by default and configured through environment variables only:
 | `ACCOUNTSERV_WEB_SESSION_TTL_SECONDS` | *(unset)* | Optional session lifetime override in seconds (takes precedence; mainly for tests) |
 | `ACCOUNTSERV_EQUIV_ISSUER` | *(dashboard URL)* | Equivalence credential `iss` URL |
 | `ACCOUNTSERV_EQUIV_AUDIENCE` | `sankaku` | This server's own audience id for presented credentials |
-| `ACCOUNTSERV_EQUIV_SIGNING_SEED` | *(unset)* | Base64 32-byte Ed25519 signing seed. **Set this in production**: without it an ephemeral key is generated at startup and every issued credential becomes invalid on restart. Keep it in the secret store (e.g. Coolify env), never in the repository |
+| `ACCOUNTSERV_EQUIV_SIGNING_SEED` | *(unset)* | Base64 32-byte Ed25519 signing seed. When unset, a seed is generated once and stored in `accountserv-equiv-signing.key` next to the account database, then reused on every restart. Either way, back the seed up with the account database and never commit it to the repository |
+| `ACCOUNTSERV_EQUIV_STATE_PATH` | `accountserv-equiv.json` next to the account database | Equivalence ledger state file: Authentik links, issued/revoked credential records, shadow accounts, and audit entries |
+| `ACCOUNTSERV_EQUIV_SIGNING_KEY_PATH` | `accountserv-equiv-signing.key` next to the account database | File holding the generated signing seed when `ACCOUNTSERV_EQUIV_SIGNING_SEED` is unset |
+| `ACCOUNTSERV_WEB_SESSION_STATE_PATH` | `accountserv-web-sessions.json` next to the account database | Web session state file. Only SHA-256 hashes of session tokens are stored |
 | `ACCOUNTSERV_EQUIV_PREVIOUS_SEED` / `ACCOUNTSERV_EQUIV_PREVIOUS_UNTIL_UNIX` | *(unset)* | Previous signing seed kept verifiable during key rotation (7-day overlap by policy), with its expiry as a Unix timestamp |
 | `ACCOUNTSERV_EQUIV_REQUEST_TTL_SECONDS` | `600` | Approval-request lifetime (short-lived code) |
 | `ACCOUNTSERV_EQUIV_TRUST_JSON` | *(unset)* | JSON array of trusted federated issuers (manual registration, pinned key fingerprints, per-issuer scope cap) |
@@ -249,8 +252,10 @@ failed sign-in never leaves an uploaded file behind in storage. The ticket
 must be unused, unexpired and bound to the same account. The URL is taken as
 given: the dashboard only passes back the URL its storage relay returned, and
 only the dashboard holds the secret, so arbitrary URLs cannot be registered
-through this route by anyone else. Sessions, tickets, and challenges are
-held in memory; a server restart signs everyone out.
+through this route by anyone else. Web sessions are stored in
+`accountserv-web-sessions.json` next to the account database (token hashes
+only), so a server restart does not sign everyone out. Upload tickets and
+challenges are short-lived and held in memory only.
 
 ### Equivalence credentials
 
@@ -269,9 +274,14 @@ Revocation is immediate on the issuing server; across federated servers
 the 12-hour lifetime is the bound. Federated issuers are trusted only
 through the manually maintained trust list with pinned key fingerprints
 and a per-issuer scope cap (default `identified` + upload); accepted
-foreign credentials map to shadow accounts (`account@issuer`). Audit
-events (issue, approve, present, revoke, link) are recorded with a
-90-day retention shape; currently in memory.
+foreign credentials map to shadow accounts (`account@issuer`). The
+Authentik link ledger, issued/revoked credential records, shadow
+accounts, and audit events (issue, approve, present, revoke, link;
+90-day retention) are stored in `accountserv-equiv.json` next to the
+account database and reloaded at startup, so they survive a server
+restart. Approval/link requests and presentation challenges are
+short-lived and held in memory only; a restart drops pending requests,
+which are then created again.
 
 | Endpoint | Purpose |
 |---|---|
@@ -315,7 +325,8 @@ In the Marusankakusikaku deployment only one world (sankaku) runs
 AccountServ with the bridge; the other worlds have no bridge and their
 dashboards fail closed. The bridge binds on the private container network,
 the dashboard holds the shared secret and the Zipline credentials, and the
-signing seed lives in the deployment secret store.
+signing seed lives in the deployment secret store or in the generated
+signing key file next to the account database.
 
 ## Architecture and boundaries
 
@@ -336,7 +347,7 @@ Its checks are split as follows:
 
 - **Package metadata and configuration:** parses package/config JSON, checks required source and Unity metadata files exist, and checks expected strings in the Unity asmdef references. This is not a C# compilation.
 - **Unity client tests:** `Tests/Editor/AccountServSettingsTabTests.cs` contains EditMode tests for registration into `SettingsProvider.ExternalTabs` and duplicate prevention. Run these with Unity Test Runner in a compatible Basis Unity project; the current GitHub Actions workflow does not execute Unity Editor tests. The actual `PanelButton` prefab instantiation and in-client visibility still require a compatible Unity runtime check.
-- **Test AccountServ server logic:** `Server~/BasisNetworkServer.Tests` compiles `AccountServService.cs` and the rate limiter together with small stand-ins for Basis' logger and permission manager, and covers the challenge-response round trip, replay and lockout, the account policy, legacy credential upgrade, persistence across restarts and role management. CI runs it with `dotnet test Server~/BasisNetworkServer.Tests/BasisAccountServ.Server.Tests.csproj --configuration Release`.
+- **Test AccountServ server logic:** `Server~/BasisNetworkServer.Tests` compiles the server sources together with small stand-ins for Basis' logger and permission manager, and covers the challenge-response round trip, replay and lockout, the account policy, legacy credential upgrade, persistence across restarts (accounts, Authentik links, issued/revoked credentials, the signing key, and web sessions) and role management. CI runs it with `dotnet test Server~/BasisNetworkServer.Tests/BasisAccountServ.Server.Tests.csproj --configuration Release`.
 - **Compile AccountServ server module:** injects the server source into the official Basis checkout pinned by `BASIS_REF` in `.github/workflows/ci.yml` and runs `dotnet build` on `BasisNetworkServer`. The pin is bumped only together with a verified local build, so CI does not silently track the moving `developer` branch.
 - **Web bridge end-to-end (internal harness):** login/upload separation (18 cases) and equivalence credentials with an Authentik stub (35 cases) pass against the real bridge with Basis type stand-ins and a storage stub. Verify a live Authentik connection, real-browser operation, and in-server identified/role reflection in your own deployment.
 - **Build central authentication API:** builds the ASP.NET Core API with .NET 10.
