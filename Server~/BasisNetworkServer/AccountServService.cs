@@ -606,19 +606,27 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
                     Account = account.Name,
                     DisplayName = account.DisplayName ?? string.Empty,
                     Bio = account.Bio ?? string.Empty,
-                    AvatarName = account.AvatarName ?? string.Empty
+                    AvatarName = account.AvatarName ?? string.Empty,
+                    Visibility = NormalizeProfileVisibility(account.ProfileVisibility)
                 };
                 return true;
             }
         }
 
+        public static string NormalizeProfileVisibility(string visibility)
+        {
+            string value = (visibility ?? string.Empty).Trim().ToLowerInvariant();
+            return value == "public" || value == "private" ? value : "friends";
+        }
+
         public static bool UpdateProfile(string accountName, string displayName,
-            string bio, string avatarName, out string error)
+            string bio, string avatarName, string visibility, out string error)
         {
             error = null;
             displayName = (displayName ?? string.Empty).Trim();
             bio = (bio ?? string.Empty).Trim();
             avatarName = (avatarName ?? string.Empty).Trim();
+            visibility = NormalizeProfileVisibility(visibility);
             if (!IsValidProfileText(displayName, 64, false))
             {
                 error = "Display name must be at most 64 characters without control characters.";
@@ -646,9 +654,11 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
                 string oldDisplayName = account.DisplayName;
                 string oldBio = account.Bio;
                 string oldAvatarName = account.AvatarName;
+                string oldVisibility = account.ProfileVisibility;
                 account.DisplayName = displayName;
                 account.Bio = bio;
                 account.AvatarName = avatarName;
+                account.ProfileVisibility = visibility;
                 try
                 {
                     Save_NoLock();
@@ -659,6 +669,7 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
                     account.DisplayName = oldDisplayName;
                     account.Bio = oldBio;
                     account.AvatarName = oldAvatarName;
+                    account.ProfileVisibility = oldVisibility;
                     BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
                     error = "The account database could not be saved. Contact the server administrator.";
                     return false;
@@ -1011,6 +1022,7 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
             public string DisplayName { get; set; } = string.Empty;
             public string Bio { get; set; } = string.Empty;
             public string AvatarName { get; set; } = string.Empty;
+            public string ProfileVisibility { get; set; } = "friends";
             public List<string> Blocks { get; set; } = new List<string>();
         }
 
@@ -1047,5 +1059,6 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
         public string DisplayName { get; set; }
         public string Bio { get; set; }
         public string AvatarName { get; set; }
+        public string Visibility { get; set; }
     }
 }
