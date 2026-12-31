@@ -12,6 +12,35 @@ namespace Basis.Network.Core
     }
 }
 
+namespace Basis.Network.Core
+{
+    public static class Configuration
+    {
+        public static string DefaultLibraryFolderName => "config";
+    }
+
+    public static class BasisNetworkServerLibrary
+    {
+        public static void BroadcastLibraryToAll() { }
+    }
+}
+
+namespace BasisNetworking.InitialData
+{
+    public sealed class BasisDefaultLibraryConfiguration
+    {
+        public byte Mode { get; set; }
+        public string Url { get; set; }
+        public string Password { get; set; }
+    }
+
+    public static class BasisDefaultLibraryLoader
+    {
+        public static string SaveItem(string folder,
+            BasisDefaultLibraryConfiguration config) => "stub.json";
+    }
+}
+
 namespace BasisPermissions
 {
     public sealed class FakePermissionManager

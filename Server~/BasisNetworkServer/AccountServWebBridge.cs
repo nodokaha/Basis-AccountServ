@@ -79,6 +79,15 @@ namespace BasisAccountServ
     ///                                    session lifetime in seconds
     ///                                    (takes precedence; mainly for
     ///                                    tests)
+    ///   ACCOUNTSERV_WEB_SESSION_STATE_PATH
+    ///                                    web session state file (default
+    ///                                    accountserv-web-sessions.json
+    ///                                    next to the account database).
+    ///                                    Only token hashes are stored, so
+    ///                                    sessions survive a restart
+    ///                                    without keeping usable tokens
+    ///                                    on disk. Upload tickets stay in
+    ///                                    memory only.
     /// </summary>
     public static class AccountServWebBridge
     {
@@ -105,8 +114,9 @@ namespace BasisAccountServ
             new Dictionary<string, UploadTicket>();
 
         /// <summary>A web session issued after a successful verification.
-        /// The dictionary key is the session token itself; sessions live in
-        /// memory only, so a server restart signs everyone out.</summary>
+        /// The dictionary key is the SHA-256 hash of the session token;
+        /// sessions are stored in the session state file and reloaded at
+        /// startup, so a server restart does not sign everyone out.</summary>
         private sealed class WebSession
         {
             public string Account;
@@ -119,6 +129,9 @@ namespace BasisAccountServ
 
         private static readonly Dictionary<string, WebSession> Sessions =
             new Dictionary<string, WebSession>();
+
+        private static bool _sessionsLoaded;
+        private static string _sessionStatePath;
 
         public static void StartIfEnabled()
         {
@@ -147,6 +160,7 @@ namespace BasisAccountServ
 
             _ticketTtl = ReadTicketTtl();
             _sessionTtl = ReadSessionTtl();
+            lock (Gate) EnsureSessionsLoadedLocked();
             AccountServEquivalence.InitializeFromEnv();
 
             lock (Gate)
@@ -183,7 +197,6 @@ namespace BasisAccountServ
                 listener = _listener;
                 _listener = null;
                 Tickets.Clear();
-                Sessions.Clear();
             }
 
             try
@@ -443,7 +456,12 @@ namespace BasisAccountServ
             string sessionToken = GetString(root, "sessionToken");
             if (!string.IsNullOrWhiteSpace(sessionToken))
             {
-                lock (Gate) Sessions.Remove(sessionToken);
+                lock (Gate)
+                {
+                    EnsureSessionsLoadedLocked();
+                    if (Sessions.Remove(HashToken(sessionToken)))
+                        SaveSessionsLocked();
+                }
             }
             var payload = new Dictionary<string, object> { ["ok"] = true };
             WriteJson(context, 200, JsonSerializer.Serialize(payload));
@@ -534,13 +552,15 @@ namespace BasisAccountServ
 
             lock (Gate)
             {
+                EnsureSessionsLoadedLocked();
                 PruneSessionsLocked();
-                Sessions[sessionToken] = new WebSession
+                Sessions[HashToken(sessionToken)] = new WebSession
                 {
                     Account = account.Trim(),
                     Amr = string.IsNullOrEmpty(amr) ? "password" : amr,
                     ExpiresUtc = DateTime.UtcNow.Add(_sessionTtl)
                 };
+                SaveSessionsLocked();
             }
             return sessionToken;
         }
@@ -562,13 +582,16 @@ namespace BasisAccountServ
                 return false;
             lock (Gate)
             {
+                EnsureSessionsLoadedLocked();
+                string tokenHash = HashToken(sessionToken);
                 WebSession record;
-                if (!Sessions.TryGetValue(sessionToken, out record))
+                if (!Sessions.TryGetValue(tokenHash, out record))
                     return false;
                 double remaining = (record.ExpiresUtc - DateTime.UtcNow).TotalSeconds;
                 if (remaining <= 0)
                 {
-                    Sessions.Remove(sessionToken);
+                    Sessions.Remove(tokenHash);
+                    SaveSessionsLocked();
                     return false;
                 }
                 account = record.Account;
@@ -589,6 +612,108 @@ namespace BasisAccountServ
             }
             foreach (string key in expired)
                 Sessions.Remove(key);
+        }
+
+        private static string HashToken(string sessionToken)
+        {
+            using (SHA256 sha = SHA256.Create())
+                return Convert.ToBase64String(sha.ComputeHash(
+                    Encoding.UTF8.GetBytes(sessionToken.Trim())));
+        }
+
+        private sealed class PersistedSessions
+        {
+            public int Version { get; set; }
+            public List<PersistedSession> Sessions { get; set; } =
+                new List<PersistedSession>();
+        }
+        private sealed class PersistedSession
+        {
+            public string TokenHash { get; set; }
+            public string Account { get; set; }
+            public string Amr { get; set; }
+            public DateTime ExpiresUtc { get; set; }
+        }
+
+        private static void EnsureSessionsLoadedLocked()
+        {
+            if (_sessionsLoaded) return;
+            _sessionsLoaded = true;
+            _sessionStatePath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_WEB_SESSION_STATE_PATH",
+                "accountserv-web-sessions.json");
+            if (!File.Exists(_sessionStatePath)) return;
+            try
+            {
+                PersistedSessions state =
+                    JsonSerializer.Deserialize<PersistedSessions>(
+                        File.ReadAllText(_sessionStatePath));
+                if (state == null || state.Sessions == null) return;
+                DateTime now = DateTime.UtcNow;
+                foreach (PersistedSession session in state.Sessions)
+                {
+                    if (string.IsNullOrEmpty(session.TokenHash) ||
+                        string.IsNullOrEmpty(session.Account) ||
+                        session.ExpiresUtc <= now) continue;
+                    Sessions[session.TokenHash] = new WebSession
+                    {
+                        Account = session.Account,
+                        Amr = string.IsNullOrEmpty(session.Amr)
+                            ? "password" : session.Amr,
+                        ExpiresUtc = session.ExpiresUtc,
+                    };
+                }
+                BNL.Log("[AccountServ] Web bridge: loaded " + Sessions.Count +
+                        " web session(s) from " + _sessionStatePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved =
+                    AccountServStateFile.PreserveBroken(_sessionStatePath);
+                BNL.LogError("[AccountServ] Web bridge: session state file " +
+                             _sessionStatePath + " could not be loaded (" +
+                             ex.Message + "); starting with no sessions." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " +
+                                   preserved + "."));
+            }
+        }
+
+        private static void SaveSessionsLocked()
+        {
+            if (_sessionStatePath == null) return;
+            try
+            {
+                var state = new PersistedSessions { Version = 1 };
+                foreach (KeyValuePair<string, WebSession> entry in Sessions)
+                    state.Sessions.Add(new PersistedSession
+                    {
+                        TokenHash = entry.Key,
+                        Account = entry.Value.Account,
+                        Amr = entry.Value.Amr,
+                        ExpiresUtc = entry.Value.ExpiresUtc,
+                    });
+                AccountServStateFile.WriteAtomic(_sessionStatePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Web bridge: session state file " +
+                             _sessionStatePath + " could not be saved: " +
+                             ex.Message);
+            }
+        }
+
+        internal static void ResetSessionsForTests()
+        {
+            lock (Gate)
+            {
+                Sessions.Clear();
+                _sessionsLoaded = false;
+                _sessionStatePath = null;
+            }
         }
 
         private static TimeSpan ReadSessionTtl()
