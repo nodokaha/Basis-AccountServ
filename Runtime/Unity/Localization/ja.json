@@ -1,0 +1,114 @@
+{
+  "code": "ja",
+  "nativeName": "日本語",
+  "entries": [
+    {
+      "key": "accountserv.status.title",
+      "value": "AccountServの状態"
+    },
+    {
+      "key": "accountserv.status.connected",
+      "value": "AccountServに対応したサーバーに接続しています。"
+    },
+    {
+      "key": "accountserv.status.unavailable",
+      "value": "このサーバーではAccountServを利用できないか、接続の準備ができていません。"
+    },
+    {
+      "key": "accountserv.account.title",
+      "value": "アカウント"
+    },
+    {
+      "key": "accountserv.account.description",
+      "value": "このBasis ID用のアカウントを登録するか、既存のアカウントで本人確認をします。"
+    },
+    {
+      "key": "accountserv.account.name",
+      "value": "アカウント名"
+    },
+    {
+      "key": "accountserv.account.name.description",
+      "value": "AccountServのアカウント名です。"
+    },
+    {
+      "key": "accountserv.account.name.required",
+      "value": "アカウント名を入力してください。"
+    },
+    {
+      "key": "accountserv.password.title",
+      "value": "パスワード"
+    },
+    {
+      "key": "accountserv.password.description",
+      "value": "端末内で処理されます。パスワードそのものは送信されません。"
+    },
+    {
+      "key": "accountserv.password.required",
+      "value": "パスワードを入力してください。"
+    },
+    {
+      "key": "accountserv.password.tooShort",
+      "value": "パスワードは12文字以上にしてください。"
+    },
+    {
+      "key": "accountserv.password.tooLong",
+      "value": "パスワードは256文字以内にしてください。"
+    },
+    {
+      "key": "accountserv.register",
+      "value": "アカウント登録"
+    },
+    {
+      "key": "accountserv.identify",
+      "value": "本人確認"
+    },
+    {
+      "key": "accountserv.session.title",
+      "value": "セッション"
+    },
+    {
+      "key": "accountserv.session.description",
+      "value": "セッションは認証済みのBasis UUIDに紐付いています。"
+    },
+    {
+      "key": "accountserv.session.status",
+      "value": "状態を確認"
+    },
+    {
+      "key": "accountserv.session.logout",
+      "value": "ログアウト"
+    },
+    {
+      "key": "accountserv.operator.title",
+      "value": "管理"
+    },
+    {
+      "key": "accountserv.operator.description",
+      "value": "ロールを変更できるのは既存のBasis管理者だけです。権限はサーバーが確認します。"
+    },
+    {
+      "key": "accountserv.operator.target",
+      "value": "対象のBasis UUID"
+    },
+    {
+      "key": "accountserv.operator.target.description",
+      "value": "対象アカウントのDIDキーUUIDです。"
+    },
+    {
+      "key": "accountserv.operator.target.required",
+      "value": "対象のBasis UUIDを入力してください。"
+    },
+    {
+      "key": "accountserv.operator.role",
+      "value": "ロール"
+    },
+    {
+      "key": "accountserv.operator.apply",
+      "value": "ロールを適用"
+    },
+    {
+      "key": "accountserv.request.notSent",
+      "value": "要求を送信できませんでした。接続とAccountServサーバープラグインを確認してください。"
+    }
+  ]
+}

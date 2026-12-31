@@ -30,10 +30,10 @@ namespace BasisAccountServ
 
             feedback = PanelElementDescriptor.CreateNew(
                 PanelElementDescriptor.ElementStyles.Group, content);
-            feedback.SetTitle("AccountServ status");
+            feedback.SetTitle(AccountServLocalization.Get("accountserv.status.title"));
             feedback.SetDescription(AccountServClient.IsAvailable
-                ? "Connected to a server advertising AccountServ."
-                : "AccountServ is not available on this server, or the connection is not ready.");
+                ? AccountServLocalization.Get("accountserv.status.connected")
+                : AccountServLocalization.Get("accountserv.status.unavailable"));
 
             BuildAccountSection(content);
             BuildSessionSection(content);
@@ -47,30 +47,30 @@ namespace BasisAccountServ
         {
             PanelElementDescriptor group = PanelElementDescriptor.CreateNew(
                 PanelElementDescriptor.ElementStyles.Group, content);
-            group.SetTitle("Account");
-            group.SetDescription("Register an account for this Basis identity, or identify an existing account.");
+            group.SetTitle(AccountServLocalization.Get("accountserv.account.title"));
+            group.SetDescription(AccountServLocalization.Get("accountserv.account.description"));
 
             accountNameField = PanelTextField.CreateNewEntry(group.ContentParent);
-            accountNameField.Descriptor.SetTitle("Account name");
-            accountNameField.Descriptor.SetDescription("The AccountServ account name.");
-            accountNameField.SetRequired("Enter an account name.", false);
+            accountNameField.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.account.name"));
+            accountNameField.Descriptor.SetDescription(AccountServLocalization.Get("accountserv.account.name.description"));
+            accountNameField.SetRequired(AccountServLocalization.Get("accountserv.account.name.required"), false);
 
             passwordField = PanelTextField.CreateNewEntry(group.ContentParent);
-            passwordField.Descriptor.SetTitle("Password");
-            passwordField.Descriptor.SetDescription("Processed locally. The password itself is never sent.");
+            passwordField.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.password.title"));
+            passwordField.Descriptor.SetDescription(AccountServLocalization.Get("accountserv.password.description"));
             if (passwordField._inputField != null)
                 passwordField._inputField.contentType = TMP_InputField.ContentType.Password;
             passwordField.SetValidator(value =>
-                string.IsNullOrEmpty(value) ? "Enter your password." :
-                value.Length < AccountServClientProtocol.MinimumPasswordLength ? "Password must contain at least 12 characters." :
-                value.Length > 256 ? "Password must not exceed 256 characters." : null, false);
+                string.IsNullOrEmpty(value) ? AccountServLocalization.Get("accountserv.password.required") :
+                value.Length < AccountServClientProtocol.MinimumPasswordLength ? AccountServLocalization.Get("accountserv.password.tooShort") :
+                value.Length > 256 ? AccountServLocalization.Get("accountserv.password.tooLong") : null, false);
 
             PanelButton register = PanelButton.CreateNew(PanelButton.ButtonStyles.AcceptButton, group.ContentParent);
-            register.Descriptor.SetTitle("Register account");
+            register.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.register"));
             register.OnClicked += () => SubmitCredentials(true);
 
             PanelButton identify = PanelButton.CreateNew(PanelButton.ButtonStyles.StandardButton, group.ContentParent);
-            identify.Descriptor.SetTitle("Identify");
+            identify.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.identify"));
             identify.OnClicked += () => SubmitCredentials(false);
         }
 
@@ -78,15 +78,15 @@ namespace BasisAccountServ
         {
             PanelElementDescriptor group = PanelElementDescriptor.CreateNew(
                 PanelElementDescriptor.ElementStyles.Group, content);
-            group.SetTitle("Session");
-            group.SetDescription("The session is bound to the authenticated Basis UUID.");
+            group.SetTitle(AccountServLocalization.Get("accountserv.session.title"));
+            group.SetDescription(AccountServLocalization.Get("accountserv.session.description"));
 
             PanelButton status = PanelButton.CreateNew(group.ContentParent);
-            status.Descriptor.SetTitle("Check status");
+            status.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.session.status"));
             status.OnClicked += () => ReportSendResult(AccountServClient.GetStatus());
 
             PanelButton logout = PanelButton.CreateNew(PanelButton.ButtonStyles.CancelButton, group.ContentParent);
-            logout.Descriptor.SetTitle("Log out");
+            logout.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.session.logout"));
             logout.OnClicked += () => ReportSendResult(AccountServClient.Logout());
         }
 
@@ -94,21 +94,21 @@ namespace BasisAccountServ
         {
             PanelElementDescriptor group = PanelElementDescriptor.CreateNew(
                 PanelElementDescriptor.ElementStyles.Group, content);
-            group.SetTitle("Operator");
-            group.SetDescription("Only an existing Basis admin can change roles. The server verifies permission.");
+            group.SetTitle(AccountServLocalization.Get("accountserv.operator.title"));
+            group.SetDescription(AccountServLocalization.Get("accountserv.operator.description"));
 
             targetUuidField = PanelTextField.CreateNewEntry(group.ContentParent);
-            targetUuidField.Descriptor.SetTitle("Target Basis UUID");
-            targetUuidField.Descriptor.SetDescription("The DID key UUID of the target account.");
-            targetUuidField.SetRequired("Enter a target Basis UUID.", false);
+            targetUuidField.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.operator.target"));
+            targetUuidField.Descriptor.SetDescription(AccountServLocalization.Get("accountserv.operator.target.description"));
+            targetUuidField.SetRequired(AccountServLocalization.Get("accountserv.operator.target.required"), false);
 
             roleDropdown = PanelDropdown.CreateNewEntry(group.ContentParent);
-            roleDropdown.Descriptor.SetTitle("Role");
+            roleDropdown.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.operator.role"));
             roleDropdown.AssignEntries(new List<string> { "admin", "moderator", "none" });
             roleDropdown.SetValueWithoutNotify("moderator");
 
             PanelButton apply = PanelButton.CreateNew(PanelButton.ButtonStyles.StandardButton, group.ContentParent);
-            apply.Descriptor.SetTitle("Apply role");
+            apply.Descriptor.SetTitle(AccountServLocalization.Get("accountserv.operator.apply"));
             apply.OnClicked += () =>
             {
                 if (targetUuidField == null || !targetUuidField.Validate()) return;
@@ -153,7 +153,7 @@ namespace BasisAccountServ
         private void ReportSendResult(bool sent)
         {
             if (!sent && feedback != null)
-                feedback.SetDescription("Request not sent. Check the connection and AccountServ server plugin.");
+                feedback.SetDescription(AccountServLocalization.Get("accountserv.request.notSent"));
         }
 
         private void OnDestroy()

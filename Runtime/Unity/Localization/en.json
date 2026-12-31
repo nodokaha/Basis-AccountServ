@@ -1,0 +1,114 @@
+{
+  "code": "en",
+  "nativeName": "English",
+  "entries": [
+    {
+      "key": "accountserv.status.title",
+      "value": "AccountServ status"
+    },
+    {
+      "key": "accountserv.status.connected",
+      "value": "Connected to a server advertising AccountServ."
+    },
+    {
+      "key": "accountserv.status.unavailable",
+      "value": "AccountServ is not available on this server, or the connection is not ready."
+    },
+    {
+      "key": "accountserv.account.title",
+      "value": "Account"
+    },
+    {
+      "key": "accountserv.account.description",
+      "value": "Register an account for this Basis identity, or identify an existing account."
+    },
+    {
+      "key": "accountserv.account.name",
+      "value": "Account name"
+    },
+    {
+      "key": "accountserv.account.name.description",
+      "value": "The AccountServ account name."
+    },
+    {
+      "key": "accountserv.account.name.required",
+      "value": "Enter an account name."
+    },
+    {
+      "key": "accountserv.password.title",
+      "value": "Password"
+    },
+    {
+      "key": "accountserv.password.description",
+      "value": "Processed locally. The password itself is never sent."
+    },
+    {
+      "key": "accountserv.password.required",
+      "value": "Enter your password."
+    },
+    {
+      "key": "accountserv.password.tooShort",
+      "value": "Password must contain at least 12 characters."
+    },
+    {
+      "key": "accountserv.password.tooLong",
+      "value": "Password must not exceed 256 characters."
+    },
+    {
+      "key": "accountserv.register",
+      "value": "Register account"
+    },
+    {
+      "key": "accountserv.identify",
+      "value": "Identify"
+    },
+    {
+      "key": "accountserv.session.title",
+      "value": "Session"
+    },
+    {
+      "key": "accountserv.session.description",
+      "value": "The session is bound to the authenticated Basis UUID."
+    },
+    {
+      "key": "accountserv.session.status",
+      "value": "Check status"
+    },
+    {
+      "key": "accountserv.session.logout",
+      "value": "Log out"
+    },
+    {
+      "key": "accountserv.operator.title",
+      "value": "Operator"
+    },
+    {
+      "key": "accountserv.operator.description",
+      "value": "Only an existing Basis admin can change roles. The server verifies permission."
+    },
+    {
+      "key": "accountserv.operator.target",
+      "value": "Target Basis UUID"
+    },
+    {
+      "key": "accountserv.operator.target.description",
+      "value": "The DID key UUID of the target account."
+    },
+    {
+      "key": "accountserv.operator.target.required",
+      "value": "Enter a target Basis UUID."
+    },
+    {
+      "key": "accountserv.operator.role",
+      "value": "Role"
+    },
+    {
+      "key": "accountserv.operator.apply",
+      "value": "Apply role"
+    },
+    {
+      "key": "accountserv.request.notSent",
+      "value": "Request not sent. Check the connection and AccountServ server plugin."
+    }
+  ]
+}

@@ -417,6 +417,124 @@ namespace BasisAccountServ
             }
         }
 
+public static IReadOnlyCollection<string> SearchAccounts(string query, string excludeAccount, int limit)
+        {
+            if (string.IsNullOrWhiteSpace(query) || query.Trim().Length < 2)
+                return Array.Empty<string>();
+            string needle = NormalizeName(query);
+            string exclude = string.IsNullOrWhiteSpace(excludeAccount) ? null : NormalizeName(excludeAccount);
+            lock (Gate)
+            {
+                EnsureInitialized();
+                return Accounts.Values
+                    .Where(a => NormalizeName(a.Name).Contains(needle))
+                    .Where(a => exclude == null || NormalizeName(a.Name) != exclude)
+                    .Select(a => a.Name)
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .Take(Math.Clamp(limit, 1, 20))
+                    .ToArray();
+            }
+        }
+
+        public static IReadOnlyCollection<string> ListFriends(string accountName)
+        {
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (string.IsNullOrWhiteSpace(accountName) ||
+                    !Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account) ||
+                    account.Friends == null)
+                    return Array.Empty<string>();
+                return account.Friends
+                    .Where(f => Accounts.ContainsKey(NormalizeName(f)))
+                    .Select(f => Accounts[NormalizeName(f)].Name)
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+        }
+
+        public static bool AddFriend(string accountName, string friendName, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(friendName))
+            {
+                error = "Account name is required.";
+                return false;
+            }
+            if (NormalizeName(accountName) == NormalizeName(friendName))
+            {
+                error = "You cannot add yourself.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (!Accounts.TryGetValue(NormalizeName(friendName), out AccountRecord friend))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (account.Friends == null) account.Friends = new List<string>();
+                if (account.Friends.Any(f => NormalizeName(f) == NormalizeName(friend.Name)))
+                    return true;
+                account.Friends.Add(friend.Name);
+                try
+                {
+                    Save_NoLock();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    account.Friends.Remove(friend.Name);
+                    BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
+                    error = "The account database could not be saved. Contact the server administrator.";
+                    return false;
+                }
+            }
+        }
+
+        public static bool RemoveFriend(string accountName, string friendName, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(friendName))
+            {
+                error = "Account name is required.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (account.Friends == null) account.Friends = new List<string>();
+                string existing = account.Friends.FirstOrDefault(
+                    f => NormalizeName(f) == NormalizeName(friendName));
+                if (existing == null)
+                    return true;
+                account.Friends.Remove(existing);
+                try
+                {
+                    Save_NoLock();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    account.Friends.Add(existing);
+                    BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
+                    error = "The account database could not be saved. Contact the server administrator.";
+                    return false;
+                }
+            }
+        }
+
         /// <summary>
         /// Resolves the Basis identity that owns an account. Server-side flows that start
         /// from an account name instead of an authenticated peer (such as the web upload
@@ -617,6 +735,7 @@ namespace BasisAccountServ
             public string PasswordHash { get; set; }
             public int CredentialVersion { get; set; }
             public DateTime CreatedUtc { get; set; }
+            public List<string> Friends { get; set; } = new List<string>();
         }
 
         private sealed class SessionRecord

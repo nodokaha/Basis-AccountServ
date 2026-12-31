@@ -237,6 +237,10 @@ namespace BasisAccountServ
                 bool isSessionTicket = request.HttpMethod == "POST" && path == "/internal/session/ticket";
                 bool isSessionWhoami = request.HttpMethod == "POST" && path == "/internal/session/whoami";
                 bool isSessionLogout = request.HttpMethod == "POST" && path == "/internal/session/logout";
+                bool isAccountSearch = request.HttpMethod == "POST" && path == "/internal/accounts/search";
+                bool isFriendList = request.HttpMethod == "POST" && path == "/internal/friends/list";
+                bool isFriendAdd = request.HttpMethod == "POST" && path == "/internal/friends/add";
+                bool isFriendRemove = request.HttpMethod == "POST" && path == "/internal/friends/remove";
                 bool isEquivalence = request.HttpMethod == "POST" &&
                     AccountServEquivalence.IsEquivalencePath(path);
                 // Public federation metadata: no secret, read-only. The
@@ -253,7 +257,8 @@ namespace BasisAccountServ
                     return;
                 }
                 if (!isChallenge && !isVerify && !isAdd && !isEquivalence &&
-                    !isSessionTicket && !isSessionWhoami && !isSessionLogout)
+                    !isSessionTicket && !isSessionWhoami && !isSessionLogout &&
+                    !isAccountSearch && !isFriendList && !isFriendAdd && !isFriendRemove)
                 {
                     WriteJson(context, 404, ErrorJson("Not found."));
                     return;
@@ -291,6 +296,14 @@ namespace BasisAccountServ
                     HandleSessionWhoami(context, root);
                 else if (isSessionLogout)
                     HandleSessionLogout(context, root);
+                else if (isAccountSearch)
+                    HandleAccountSearch(context, root);
+                else if (isFriendList)
+                    HandleFriendList(context, root);
+                else if (isFriendAdd)
+                    HandleFriendChange(context, root, true);
+                else if (isFriendRemove)
+                    HandleFriendChange(context, root, false);
                 else
                     HandleAdd(context, root);
             }
@@ -433,6 +446,59 @@ namespace BasisAccountServ
                 lock (Gate) Sessions.Remove(sessionToken);
             }
             var payload = new Dictionary<string, object> { ["ok"] = true };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static void HandleAccountSearch(HttpListenerContext context, JsonElement root)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
+                return;
+            }
+            var names = AccountServService.SearchAccounts(GetString(root, "query"), account, 20);
+            var payload = new Dictionary<string, object> { ["accounts"] = names };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static void HandleFriendList(HttpListenerContext context, JsonElement root)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
+                return;
+            }
+            var payload = new Dictionary<string, object>
+            {
+                ["friends"] = AccountServService.ListFriends(account)
+            };
+            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static void HandleFriendChange(HttpListenerContext context, JsonElement root, bool add)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
+                return;
+            }
+            string error;
+            bool ok = add
+                ? AccountServService.AddFriend(account, GetString(root, "account"), out error)
+                : AccountServService.RemoveFriend(account, GetString(root, "account"), out error);
+            if (!ok)
+            {
+                WriteJson(context, 400, ErrorJson(error ?? "Request failed."));
+                return;
+            }
+            var payload = new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["friends"] = AccountServService.ListFriends(account)
+            };
             WriteJson(context, 200, JsonSerializer.Serialize(payload));
         }
 

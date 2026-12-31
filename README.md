@@ -378,3 +378,11 @@ handling is unchanged.
 ## License
 
 MIT
+
+## Languages
+
+The Unity Settings tab follows the Basis language setting (Japanese and
+English). Strings live in `Runtime/Unity/Localization/ja.json` and
+`en.json` under `accountserv.*` keys and resolve through Basis'
+localization table when present. The web dashboard has its own Japanese /
+English switch (browser language first, then the on-page selector).
