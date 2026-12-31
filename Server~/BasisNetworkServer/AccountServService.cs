@@ -86,8 +86,19 @@ namespace BasisAccountServ
                     {
                         foreach (AccountRecord account in database.Accounts)
                         {
-                            if (account != null && !string.IsNullOrWhiteSpace(account.Name))
-                                Accounts[NormalizeName(account.Name)] = account;
+                            if (account == null || string.IsNullOrWhiteSpace(account.Name))
+                                continue;
+                            if (account.Friends == null)
+                                account.Friends = new List<string>();
+                            if (account.Blocks == null)
+                                account.Blocks = new List<string>();
+                            if (account.DisplayName == null)
+                                account.DisplayName = string.Empty;
+                            if (account.Bio == null)
+                                account.Bio = string.Empty;
+                            if (account.AvatarName == null)
+                                account.AvatarName = string.Empty;
+                            Accounts[NormalizeName(account.Name)] = account;
                         }
                     }
                 }
@@ -458,6 +469,42 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
             }
         }
 
+        public static bool TryGetCanonicalAccountName(string accountName, out string canonicalName)
+        {
+            canonicalName = null;
+            if (string.IsNullOrWhiteSpace(accountName)) return false;
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                    return false;
+                canonicalName = account.Name;
+                return true;
+            }
+        }
+
+        public static IReadOnlyCollection<FriendPresenceTarget> ListFriendPresenceTargets(string accountName)
+        {
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (string.IsNullOrWhiteSpace(accountName) ||
+                    !Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account) ||
+                    account.Friends == null)
+                    return Array.Empty<FriendPresenceTarget>();
+                return account.Friends
+                    .Where(f => Accounts.ContainsKey(NormalizeName(f)))
+                    .Select(f => Accounts[NormalizeName(f)])
+                    .Where(f => !string.IsNullOrWhiteSpace(f.OwnerUuid))
+                    .Where(f => !IsBlockedBetween_NoLock(account, f))
+                    .GroupBy(f => NormalizeName(f.Name))
+                    .Select(g => g.First())
+                    .Select(f => new FriendPresenceTarget { Account = f.Name, Uuid = f.OwnerUuid })
+                    .OrderBy(t => t.Account, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+        }
+
         public static bool AddFriend(string accountName, string friendName, out string error)
         {
             error = null;
@@ -482,6 +529,11 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
                 if (!Accounts.TryGetValue(NormalizeName(friendName), out AccountRecord friend))
                 {
                     error = "Account not found.";
+                    return false;
+                }
+                if (IsBlockedBetween_NoLock(account, friend))
+                {
+                    error = "This account cannot be added.";
                     return false;
                 }
                 if (account.Friends == null) account.Friends = new List<string>();
@@ -538,6 +590,221 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
                     return false;
                 }
             }
+        }
+
+        public static bool TryGetProfile(string accountName, out AccountProfile profile)
+        {
+            profile = null;
+            if (string.IsNullOrWhiteSpace(accountName)) return false;
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                    return false;
+                profile = new AccountProfile
+                {
+                    Account = account.Name,
+                    DisplayName = account.DisplayName ?? string.Empty,
+                    Bio = account.Bio ?? string.Empty,
+                    AvatarName = account.AvatarName ?? string.Empty
+                };
+                return true;
+            }
+        }
+
+        public static bool UpdateProfile(string accountName, string displayName,
+            string bio, string avatarName, out string error)
+        {
+            error = null;
+            displayName = (displayName ?? string.Empty).Trim();
+            bio = (bio ?? string.Empty).Trim();
+            avatarName = (avatarName ?? string.Empty).Trim();
+            if (!IsValidProfileText(displayName, 64, false))
+            {
+                error = "Display name must be at most 64 characters without control characters.";
+                return false;
+            }
+            if (!IsValidProfileText(bio, 500, true))
+            {
+                error = "Bio must be at most 500 characters without control characters.";
+                return false;
+            }
+            if (!IsValidProfileText(avatarName, 128, false))
+            {
+                error = "Avatar name must be at most 128 characters without control characters.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (string.IsNullOrWhiteSpace(accountName) ||
+                    !Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                string oldDisplayName = account.DisplayName;
+                string oldBio = account.Bio;
+                string oldAvatarName = account.AvatarName;
+                account.DisplayName = displayName;
+                account.Bio = bio;
+                account.AvatarName = avatarName;
+                try
+                {
+                    Save_NoLock();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    account.DisplayName = oldDisplayName;
+                    account.Bio = oldBio;
+                    account.AvatarName = oldAvatarName;
+                    BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
+                    error = "The account database could not be saved. Contact the server administrator.";
+                    return false;
+                }
+            }
+        }
+
+        public static IReadOnlyCollection<string> ListBlocks(string accountName)
+        {
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (string.IsNullOrWhiteSpace(accountName) ||
+                    !Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account) ||
+                    account.Blocks == null)
+                    return Array.Empty<string>();
+                return account.Blocks
+                    .Where(b => Accounts.ContainsKey(NormalizeName(b)))
+                    .Select(b => Accounts[NormalizeName(b)].Name)
+                    .GroupBy(b => NormalizeName(b))
+                    .Select(g => g.First())
+                    .OrderBy(b => b, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+        }
+
+        public static bool AddBlock(string accountName, string blockedName, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(blockedName))
+            {
+                error = "Account name is required.";
+                return false;
+            }
+            if (NormalizeName(accountName) == NormalizeName(blockedName))
+            {
+                error = "You cannot block yourself.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (!Accounts.TryGetValue(NormalizeName(blockedName), out AccountRecord blocked))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (account.Blocks == null) account.Blocks = new List<string>();
+                if (account.Blocks.Any(b => NormalizeName(b) == NormalizeName(blocked.Name)))
+                    return true;
+                account.Blocks.Add(blocked.Name);
+                try
+                {
+                    Save_NoLock();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    account.Blocks.Remove(blocked.Name);
+                    BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
+                    error = "The account database could not be saved. Contact the server administrator.";
+                    return false;
+                }
+            }
+        }
+
+        public static bool RemoveBlock(string accountName, string blockedName, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(blockedName))
+            {
+                error = "Account name is required.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureInitialized();
+                if (!Accounts.TryGetValue(NormalizeName(accountName), out AccountRecord account))
+                {
+                    error = "Account not found.";
+                    return false;
+                }
+                if (account.Blocks == null) account.Blocks = new List<string>();
+                string existing = account.Blocks.FirstOrDefault(
+                    b => NormalizeName(b) == NormalizeName(blockedName));
+                if (existing == null)
+                    return true;
+                account.Blocks.Remove(existing);
+                try
+                {
+                    Save_NoLock();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    account.Blocks.Add(existing);
+                    BNL.LogError("[AccountServ] Failed to save the account database: " + exception.Message);
+                    error = "The account database could not be saved. Contact the server administrator.";
+                    return false;
+                }
+            }
+        }
+
+        public static bool IsBlockedBetween(string firstAccount, string secondAccount)
+        {
+            if (string.IsNullOrWhiteSpace(firstAccount) ||
+                string.IsNullOrWhiteSpace(secondAccount))
+                return false;
+            lock (Gate)
+            {
+                EnsureInitialized();
+                AccountRecord first;
+                AccountRecord second;
+                if (!Accounts.TryGetValue(NormalizeName(firstAccount), out first) ||
+                    !Accounts.TryGetValue(NormalizeName(secondAccount), out second))
+                    return false;
+                return IsBlockedBetween_NoLock(first, second);
+            }
+        }
+
+        private static bool IsBlockedBetween_NoLock(AccountRecord first, AccountRecord second)
+        {
+            return (first.Blocks != null &&
+                    first.Blocks.Any(b => NormalizeName(b) == NormalizeName(second.Name))) ||
+                   (second.Blocks != null &&
+                    second.Blocks.Any(b => NormalizeName(b) == NormalizeName(first.Name)));
+        }
+
+        private static bool IsValidProfileText(string value, int maxLength, bool allowNewlines)
+        {
+            if (value.Length > maxLength)
+                return false;
+            foreach (char c in value)
+            {
+                if (!char.IsControl(c))
+                    continue;
+                if (allowNewlines && (c == '\n' || c == '\r' || c == '\t'))
+                    continue;
+                return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -741,6 +1008,10 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
             public int CredentialVersion { get; set; }
             public DateTime CreatedUtc { get; set; }
             public List<string> Friends { get; set; } = new List<string>();
+            public string DisplayName { get; set; } = string.Empty;
+            public string Bio { get; set; } = string.Empty;
+            public string AvatarName { get; set; } = string.Empty;
+            public List<string> Blocks { get; set; } = new List<string>();
         }
 
         private sealed class SessionRecord
@@ -762,5 +1033,19 @@ public static IReadOnlyCollection<string> SearchAccounts(string query, string ex
             public string Nonce { get; set; }
             public DateTime ExpiresUtc { get; set; }
         }
+    }
+
+    public sealed class FriendPresenceTarget
+    {
+        public string Account { get; set; }
+        public string Uuid { get; set; }
+    }
+
+    public sealed class AccountProfile
+    {
+        public string Account { get; set; }
+        public string DisplayName { get; set; }
+        public string Bio { get; set; }
+        public string AvatarName { get; set; }
     }
 }
