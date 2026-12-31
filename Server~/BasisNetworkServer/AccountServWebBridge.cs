@@ -120,6 +120,17 @@ namespace BasisAccountServ
             "/internal/blocks/add",
             "/internal/blocks/remove",
             "/internal/reports/create",
+            "/internal/reports/list",
+            "/internal/reports/resolve",
+            "/internal/roles/get",
+            "/internal/roles/list",
+            "/internal/roles/set",
+            "/internal/audit/list",
+            "/internal/suspensions/list",
+            "/internal/suspensions/set",
+            "/internal/suspensions/remove",
+            "/internal/library/list",
+            "/internal/library/hide",
             "/internal/events/create",
             "/internal/events/list",
             "/internal/events/delete",
@@ -209,6 +220,9 @@ namespace BasisAccountServ
             public string TargetAccount;
             public string Reason;
             public DateTime CreatedUtc;
+            public DateTime? ResolvedUtc;
+            public string ResolvedBy;
+            public string ResolutionReason;
         }
 
         private static readonly List<Report> Reports = new List<Report>();
@@ -271,6 +285,8 @@ namespace BasisAccountServ
                 EnsureReportsLoadedLocked();
                 EnsureEventsLoadedLocked();
             }
+            AccountServPermissions.Initialize();
+            AccountServLibrary.Initialize();
             AccountServEquivalence.InitializeFromEnv();
 
             lock (Gate)
@@ -687,6 +703,28 @@ namespace BasisAccountServ
                     return HandleBlockChange(root, false, out status);
                 case "/internal/reports/create":
                     return HandleReportCreate(root, out status);
+                case "/internal/reports/list":
+                    return HandleReportList(root, out status);
+                case "/internal/reports/resolve":
+                    return HandleReportResolve(root, out status);
+                case "/internal/roles/get":
+                    return HandleRoleGet(root, out status);
+                case "/internal/roles/list":
+                    return HandleRoleList(root, out status);
+                case "/internal/roles/set":
+                    return HandleRoleSet(root, out status);
+                case "/internal/audit/list":
+                    return HandleAuditList(root, out status);
+                case "/internal/suspensions/list":
+                    return HandleSuspensionList(root, out status);
+                case "/internal/suspensions/set":
+                    return HandleSuspensionSet(root, out status);
+                case "/internal/suspensions/remove":
+                    return HandleSuspensionRemove(root, out status);
+                case "/internal/library/list":
+                    return HandleLibraryList(root, out status);
+                case "/internal/library/hide":
+                    return HandleLibraryHide(root, out status);
                 case "/internal/events/create":
                     return HandleEventCreate(root, out status);
                 case "/internal/events/list":
@@ -1463,6 +1501,515 @@ namespace BasisAccountServ
             });
         }
 
+        private static bool TryGetActor(JsonElement root, out string actor)
+        {
+            string input = (GetString(root, "actor") ?? string.Empty).Trim();
+            return AccountServService.TryGetCanonicalAccountName(input,
+                out actor);
+        }
+
+        private static bool TryGetReason(JsonElement root, out string reason)
+        {
+            reason = (GetString(root, "reason") ?? string.Empty).Trim();
+            return reason.Length > 0 && IsValidText(reason, 500, true);
+        }
+
+        private static bool TryGetScope(JsonElement root, out string scope)
+        {
+            scope = (GetString(root, "scope") ?? string.Empty).Trim();
+            return scope == AccountServPermissions.GlobalScope ||
+                IsValidWorldSlug(scope);
+        }
+
+        private static Dictionary<string, object> ReportPayload(Report report)
+        {
+            return new Dictionary<string, object>
+            {
+                ["id"] = report.Id,
+                ["reporterAccount"] = report.ReporterAccount,
+                ["targetAccount"] = report.TargetAccount,
+                ["reason"] = report.Reason,
+                ["createdUtc"] = report.CreatedUtc,
+                ["status"] = report.ResolvedUtc.HasValue
+                    ? "resolved" : "open",
+                ["resolvedUtc"] = report.ResolvedUtc,
+                ["resolvedBy"] = report.ResolvedBy ?? string.Empty,
+                ["resolutionReason"] = report.ResolutionReason ?? string.Empty
+            };
+        }
+
+        private static string HandleReportList(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor) ||
+                AccountServPermissions.GlobalLevel(actor) <
+                    AccountServPermissions.ModeratorLevel)
+            {
+                status = 403;
+                return ErrorJson("Only a server-wide moderator or administrator can read reports.");
+            }
+            var reports = new List<object>();
+            lock (Gate)
+            {
+                EnsureReportsLoadedLocked();
+                foreach (Report report in Reports
+                    .OrderByDescending(r => r.CreatedUtc)
+                    .Take(500))
+                    reports.Add(ReportPayload(report));
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["reports"] = reports
+            });
+        }
+
+        private static string HandleReportResolve(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor) ||
+                AccountServPermissions.GlobalLevel(actor) <
+                    AccountServPermissions.ModeratorLevel)
+            {
+                status = 403;
+                return ErrorJson("Only a server-wide moderator or administrator can resolve reports.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            if (id.Length == 0)
+            {
+                status = 400;
+                return ErrorJson("id is required.");
+            }
+            bool alreadyResolved = false;
+            string targetAccount = null;
+            lock (Gate)
+            {
+                EnsureReportsLoadedLocked();
+                Report report = Reports.FirstOrDefault(r => r.Id == id);
+                if (report == null)
+                {
+                    status = 404;
+                    return ErrorJson("Report not found.");
+                }
+                targetAccount = report.TargetAccount;
+                if (report.ResolvedUtc.HasValue)
+                {
+                    alreadyResolved = true;
+                }
+                else
+                {
+                    report.ResolvedUtc = DateTime.UtcNow;
+                    report.ResolvedBy = actor;
+                    report.ResolutionReason = reason;
+                    if (!SaveReportsLocked())
+                    {
+                        report.ResolvedUtc = null;
+                        report.ResolvedBy = null;
+                        report.ResolutionReason = null;
+                        status = 500;
+                        return ErrorJson("The report could not be saved.");
+                    }
+                }
+            }
+            if (!alreadyResolved)
+            {
+                AccountServPermissions.AppendAudit(actor, "report.resolve",
+                    targetAccount, AccountServPermissions.GlobalScope,
+                    reason, "report " + id);
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["id"] = id,
+                ["status"] = "resolved",
+                ["alreadyResolved"] = alreadyResolved
+            });
+        }
+
+        private static string HandleRoleGet(JsonElement root, out int status)
+        {
+            string input = (GetString(root, "account") ?? string.Empty).Trim();
+            string account;
+            if (!AccountServService.TryGetCanonicalAccountName(input,
+                    out account))
+            {
+                status = 404;
+                return ErrorJson("Account not found.");
+            }
+            string globalRole;
+            Dictionary<string, string> worlds;
+            AccountServPermissions.GetRoles(account, out globalRole,
+                out worlds);
+            var worldPayload = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, string> entry in worlds)
+                worldPayload[entry.Key] = entry.Value;
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["account"] = account,
+                ["global"] = globalRole,
+                ["worlds"] = worldPayload
+            });
+        }
+
+        private static string HandleRoleList(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor) ||
+                !AccountServPermissions.HasAnyModeratorRole(actor))
+            {
+                status = 403;
+                return ErrorJson("Only moderators and administrators can list roles.");
+            }
+            var roles = new List<object>();
+            foreach (AccountServPermissions.RoleEntry entry in
+                AccountServPermissions.ListRoles())
+            {
+                roles.Add(new Dictionary<string, object>
+                {
+                    ["account"] = entry.Account,
+                    ["scope"] = entry.Scope,
+                    ["role"] = entry.Role,
+                    ["source"] = entry.Source,
+                    ["updatedBy"] = entry.UpdatedBy ?? string.Empty,
+                    ["reason"] = entry.Reason ?? string.Empty,
+                    ["updatedUtc"] = entry.UpdatedUtc
+                });
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["roles"] = roles
+            });
+        }
+
+        private static string HandleRoleSet(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string targetInput =
+                (GetString(root, "target") ?? string.Empty).Trim();
+            string target;
+            if (!AccountServService.TryGetCanonicalAccountName(targetInput,
+                    out target))
+            {
+                status = 404;
+                return ErrorJson("Account not found.");
+            }
+            string scope;
+            if (!TryGetScope(root, out scope))
+            {
+                status = 400;
+                return ErrorJson("scope must be \"*\" or a world slug.");
+            }
+            string role = (GetString(root, "role") ?? string.Empty).Trim()
+                .ToLowerInvariant();
+            int roleLevel;
+            if (!AccountServPermissions.TryParseRole(role, out roleLevel))
+            {
+                status = 400;
+                return ErrorJson("role must be admin, moderator or member.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string error;
+            bool changed;
+            if (!AccountServPermissions.TrySetRole(actor, target, scope,
+                    role, reason, out status, out error, out changed))
+                return ErrorJson(error ?? "Request failed.");
+            if (changed)
+            {
+                string scopeText = scope == AccountServPermissions.GlobalScope
+                    ? "サーバー全体" : "ワールド「" + scope + "」";
+                string roleText = role == "moderator"
+                    ? "モデレーター"
+                    : role == "admin" ? "管理者" : "一般";
+                AddNotification(target, "role", actor,
+                    scopeText + "のロールが" + roleText +
+                    "になりました。理由: " + reason);
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["account"] = target,
+                ["scope"] = scope,
+                ["role"] = role,
+                ["changed"] = changed
+            });
+        }
+
+        private static string HandleAuditList(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            List<AccountServPermissions.AuditEntry> entries;
+            string error;
+            if (!AccountServPermissions.TryListAudit(actor, out entries,
+                    out status, out error))
+                return ErrorJson(error ?? "Request failed.");
+            var payload = new List<object>();
+            foreach (AccountServPermissions.AuditEntry entry in entries)
+            {
+                payload.Add(new Dictionary<string, object>
+                {
+                    ["id"] = entry.Id,
+                    ["createdUtc"] = entry.CreatedUtc,
+                    ["actor"] = entry.Actor,
+                    ["action"] = entry.Action,
+                    ["target"] = entry.Target,
+                    ["scope"] = entry.Scope,
+                    ["reason"] = entry.Reason,
+                    ["detail"] = entry.Detail
+                });
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["entries"] = payload
+            });
+        }
+
+        private static Dictionary<string, object> SuspensionPayload(
+            AccountServPermissions.SuspensionEntry entry)
+        {
+            return new Dictionary<string, object>
+            {
+                ["account"] = entry.Account,
+                ["scope"] = entry.Scope,
+                ["createdUtc"] = entry.CreatedUtc,
+                ["expiresUtc"] = entry.ExpiresUtc,
+                ["createdBy"] = entry.CreatedBy,
+                ["reason"] = entry.Reason
+            };
+        }
+
+        private static string HandleSuspensionList(JsonElement root,
+            out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor) ||
+                !AccountServPermissions.HasAnyModeratorRole(actor))
+            {
+                status = 403;
+                return ErrorJson("Only moderators and administrators can list suspensions.");
+            }
+            var suspensions = new List<object>();
+            foreach (AccountServPermissions.SuspensionEntry entry in
+                AccountServPermissions.ListSuspensions(actor))
+                suspensions.Add(SuspensionPayload(entry));
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["suspensions"] = suspensions
+            });
+        }
+
+        private static bool TryGetSuspensionTarget(JsonElement root,
+            out string actor, out string target, out string scope,
+            out string reason, out int status, out string error)
+        {
+            actor = null;
+            target = null;
+            scope = null;
+            reason = null;
+            status = 200;
+            error = null;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                error = "Actor account not found.";
+                return false;
+            }
+            string targetInput =
+                (GetString(root, "target") ?? string.Empty).Trim();
+            if (!AccountServService.TryGetCanonicalAccountName(targetInput,
+                    out target))
+            {
+                status = 404;
+                error = "Account not found.";
+                return false;
+            }
+            if (!TryGetScope(root, out scope))
+            {
+                status = 400;
+                error = "scope must be \"*\" or a world slug.";
+                return false;
+            }
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                error = "reason is required (1-500 characters without control characters).";
+                return false;
+            }
+            return true;
+        }
+
+        private static string HandleSuspensionSet(JsonElement root,
+            out int status)
+        {
+            string actor;
+            string target;
+            string scope;
+            string reason;
+            string error;
+            if (!TryGetSuspensionTarget(root, out actor, out target,
+                    out scope, out reason, out status, out error))
+                return ErrorJson(error);
+            JsonElement hoursElement;
+            int hours;
+            if (!root.TryGetProperty("hours", out hoursElement) ||
+                hoursElement.ValueKind != JsonValueKind.Number ||
+                !hoursElement.TryGetInt32(out hours))
+            {
+                status = 400;
+                return ErrorJson("hours is required (0 means no expiry).");
+            }
+            AccountServPermissions.SuspensionEntry suspension;
+            if (!AccountServPermissions.TrySetSuspension(actor, target,
+                    scope, hours, reason, out status, out error,
+                    out suspension))
+                return ErrorJson(error ?? "Request failed.");
+            string scopeText = scope == AccountServPermissions.GlobalScope
+                ? "サーバー全体" : "ワールド「" + scope + "」";
+            string expiryText = suspension.ExpiresUtc.HasValue
+                ? suspension.ExpiresUtc.Value.ToString(
+                    "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) +
+                  " UTCまで"
+                : "無期限";
+            AddNotification(target, "suspension", actor,
+                scopeText + "の利用が停止されました（" + expiryText +
+                "）。理由: " + reason);
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["suspension"] = SuspensionPayload(suspension)
+            });
+        }
+
+        private static string HandleSuspensionRemove(JsonElement root,
+            out int status)
+        {
+            string actor;
+            string target;
+            string scope;
+            string reason;
+            string error;
+            if (!TryGetSuspensionTarget(root, out actor, out target,
+                    out scope, out reason, out status, out error))
+                return ErrorJson(error);
+            if (!AccountServPermissions.TryRemoveSuspension(actor, target,
+                    scope, reason, out status, out error))
+                return ErrorJson(error ?? "Request failed.");
+            string scopeText = scope == AccountServPermissions.GlobalScope
+                ? "サーバー全体" : "ワールド「" + scope + "」";
+            AddNotification(target, "suspension", actor,
+                scopeText + "の利用停止が解除されました。理由: " + reason);
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["account"] = target,
+                ["scope"] = scope
+            });
+        }
+
+        private static Dictionary<string, object> LibraryItemPayload(
+            AccountServLibrary.Item item)
+        {
+            return new Dictionary<string, object>
+            {
+                ["id"] = item.Id,
+                ["name"] = item.Name,
+                ["mode"] = item.Mode,
+                ["kind"] = item.Kind,
+                ["url"] = item.Url,
+                ["ownerAccount"] = item.OwnerAccount,
+                ["hidden"] = item.Hidden,
+                ["hiddenBy"] = item.HiddenBy ?? string.Empty,
+                ["hiddenUtc"] = item.HiddenUtc,
+                ["createdUtc"] = item.CreatedUtc,
+                ["canHide"] = item.CanHide
+            };
+        }
+
+        private static string HandleLibraryList(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            var items = new List<object>();
+            foreach (AccountServLibrary.Item item in
+                AccountServLibrary.ListItems(actor))
+                items.Add(LibraryItemPayload(item));
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["items"] = items
+            });
+        }
+
+        private static string HandleLibraryHide(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            string error;
+            AccountServLibrary.Item item;
+            bool alreadyHidden;
+            if (!AccountServLibrary.TryHide(actor, id, reason, out status,
+                    out error, out item, out alreadyHidden))
+                return ErrorJson(error ?? "Request failed.");
+            if (!alreadyHidden && !string.IsNullOrEmpty(item.OwnerAccount) &&
+                !string.Equals(item.OwnerAccount, actor,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                AddNotification(item.OwnerAccount, "library", actor,
+                    "ライブラリ項目「" + item.Name +
+                    "」が非公開になりました。理由: " + reason);
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["alreadyHidden"] = alreadyHidden,
+                ["item"] = LibraryItemPayload(item)
+            });
+        }
+
         private static Dictionary<string, object> EventPayload(WorldEvent worldEvent)
         {
             return new Dictionary<string, object>
@@ -2130,6 +2677,9 @@ namespace BasisAccountServ
             public string TargetAccount { get; set; }
             public string Reason { get; set; }
             public DateTime CreatedUtc { get; set; }
+            public DateTime? ResolvedUtc { get; set; }
+            public string ResolvedBy { get; set; }
+            public string ResolutionReason { get; set; }
         }
 
         private static void EnsureReportsLoadedLocked()
@@ -2160,7 +2710,10 @@ namespace BasisAccountServ
                         ReporterAccount = report.ReporterAccount,
                         TargetAccount = report.TargetAccount,
                         Reason = report.Reason,
-                        CreatedUtc = report.CreatedUtc
+                        CreatedUtc = report.CreatedUtc,
+                        ResolvedUtc = report.ResolvedUtc,
+                        ResolvedBy = report.ResolvedBy,
+                        ResolutionReason = report.ResolutionReason
                     });
                 }
                 BNL.Log("[AccountServ] Web bridge: loaded " + Reports.Count +
@@ -2194,7 +2747,10 @@ namespace BasisAccountServ
                         ReporterAccount = report.ReporterAccount,
                         TargetAccount = report.TargetAccount,
                         Reason = report.Reason,
-                        CreatedUtc = report.CreatedUtc
+                        CreatedUtc = report.CreatedUtc,
+                        ResolvedUtc = report.ResolvedUtc,
+                        ResolvedBy = report.ResolvedBy,
+                        ResolutionReason = report.ResolutionReason
                     });
                 }
                 AccountServStateFile.WriteAtomic(_reportStatePath,
@@ -2360,6 +2916,8 @@ namespace BasisAccountServ
                 _eventsLoaded = false;
                 _eventStatePath = null;
             }
+            AccountServPermissions.ResetForTests();
+            AccountServLibrary.ResetForTests();
         }
 
         internal static long SessionTtlSecondsInternal
@@ -2436,6 +2994,8 @@ namespace BasisAccountServ
                     SaveSessionsLocked();
                     return false;
                 }
+                if (AccountServPermissions.IsLoginSuspended(record.Account))
+                    return false;
                 account = record.Account;
                 amr = record.Amr;
                 remainingSeconds = (long)remaining;
@@ -2622,9 +3182,10 @@ namespace BasisAccountServ
                 WriteJson(context, 500, ErrorJson("Failed to persist the library entry."));
                 return;
             }
-            BasisNetworkServerLibrary.BroadcastLibraryToAll();
-
             string writtenName = Path.GetFileName(written);
+            AccountServLibrary.RecordUpload(writtenName, url, mode,
+                CanonicalAccount(account.Trim()));
+            BasisNetworkServerLibrary.BroadcastLibraryToAll();
             BNL.Log("[AccountServ] Web bridge: account '" + account.Trim() + "' added default library item mode=" + mode + " file=" + writtenName + " url=" + url);
 
             var payload = new Dictionary<string, object>
