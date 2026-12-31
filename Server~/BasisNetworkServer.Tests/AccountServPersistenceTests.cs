@@ -126,6 +126,14 @@ namespace BasisAccountServ.Server.Tests
             Assert.Contains("link", audit.GetRawText());
             Assert.Contains("issue", audit.GetRawText());
 
+            JsonElement sessions = Handle("/internal/equiv/sessions",
+                new Dictionary<string, object> { ["sessionToken"] = sessionToken },
+                out status);
+            Assert.Equal(200, status);
+            Assert.Equal(1, sessions.GetProperty("sessions").GetArrayLength());
+            Assert.Equal(jti, sessions.GetProperty("sessions")[0]
+                .GetProperty("jti").GetString());
+
             PresentCredential(credential);
 
             JsonElement revoked = Handle("/internal/equiv/revoke",
@@ -138,6 +146,12 @@ namespace BasisAccountServ.Server.Tests
             Assert.True(revoked.GetProperty("ok").GetBoolean());
 
             RestartServerState();
+
+            JsonElement sessionsAfter = Handle("/internal/equiv/sessions",
+                new Dictionary<string, object> { ["sessionToken"] = sessionToken },
+                out status);
+            Assert.Equal(200, status);
+            Assert.Equal(0, sessionsAfter.GetProperty("sessions").GetArrayLength());
 
             JsonElement challenge = Handle("/internal/equiv/present/challenge",
                 new Dictionary<string, object> { ["credential"] = credential },
