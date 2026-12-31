@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -93,6 +95,35 @@ namespace BasisAccountServ
     {
         private const string SecretHeaderName = "X-Bridge-Secret";
         private const long MaxBodyBytes = 64 * 1024;
+        private const int MaxActiveInvitesPerAccount = 20;
+        private const int MaxNotificationsPerAccount = 200;
+        private const int MaxReportsPerDay = 10;
+        private const int MaxUpcomingEventsPerAccount = 50;
+
+        private static readonly HashSet<string> SocialPaths = new HashSet<string>
+        {
+            "/internal/accounts/search",
+            "/internal/friends/list",
+            "/internal/friends/add",
+            "/internal/friends/remove",
+            "/internal/friends/presence-targets",
+            "/internal/invites/create",
+            "/internal/invites/list",
+            "/internal/invites/revoke",
+            "/internal/invites/resolve",
+            "/internal/notifications/list",
+            "/internal/notifications/read",
+            "/internal/profile/get",
+            "/internal/profile/update",
+            "/internal/blocks/list",
+            "/internal/blocks/add",
+            "/internal/blocks/remove",
+            "/internal/reports/create",
+            "/internal/events/create",
+            "/internal/events/list",
+            "/internal/events/delete",
+            "/internal/events/rsvp"
+        };
 
         private static readonly object Gate = new object();
 
@@ -133,6 +164,77 @@ namespace BasisAccountServ
         private static bool _sessionsLoaded;
         private static string _sessionStatePath;
 
+        private sealed class Invite
+        {
+            public string Id;
+            public string TokenHash;
+            public string FromAccount;
+            public string TargetAccount;
+            public string WorldSlug;
+            public string WorldName;
+            public string Address;
+            public DateTime CreatedUtc;
+            public DateTime ExpiresUtc;
+            public bool Revoked;
+        }
+
+        private static readonly Dictionary<string, Invite> Invites =
+            new Dictionary<string, Invite>();
+
+        private static bool _invitesLoaded;
+        private static string _inviteStatePath;
+
+        private sealed class Notification
+        {
+            public string Id;
+            public string Account;
+            public string Kind;
+            public string FromAccount;
+            public string Text;
+            public DateTime CreatedUtc;
+            public bool Read;
+        }
+
+        private static readonly List<Notification> Notifications =
+            new List<Notification>();
+
+        private static bool _notificationsLoaded;
+        private static string _notificationStatePath;
+
+        private sealed class Report
+        {
+            public string Id;
+            public string ReporterAccount;
+            public string TargetAccount;
+            public string Reason;
+            public DateTime CreatedUtc;
+        }
+
+        private static readonly List<Report> Reports = new List<Report>();
+
+        private static bool _reportsLoaded;
+        private static string _reportStatePath;
+
+        private sealed class WorldEvent
+        {
+            public string Id;
+            public string CreatorAccount;
+            public string Title;
+            public string Description;
+            public string WorldSlug;
+            public string WorldName;
+            public string Address;
+            public DateTime StartsUtc;
+            public DateTime CreatedUtc;
+            public List<string> Participants = new List<string>();
+        }
+
+        private static readonly Dictionary<string, WorldEvent> Events =
+            new Dictionary<string, WorldEvent>();
+
+        private static bool _eventsLoaded;
+        private static string _eventStatePath;
+
         public static void StartIfEnabled()
         {
             if (!ReadBool("ACCOUNTSERV_WEB_ENABLED", false))
@@ -160,7 +262,14 @@ namespace BasisAccountServ
 
             _ticketTtl = ReadTicketTtl();
             _sessionTtl = ReadSessionTtl();
-            lock (Gate) EnsureSessionsLoadedLocked();
+            lock (Gate)
+            {
+                EnsureSessionsLoadedLocked();
+                EnsureInvitesLoadedLocked();
+                EnsureNotificationsLoadedLocked();
+                EnsureReportsLoadedLocked();
+                EnsureEventsLoadedLocked();
+            }
             AccountServEquivalence.InitializeFromEnv();
 
             lock (Gate)
@@ -250,10 +359,7 @@ namespace BasisAccountServ
                 bool isSessionTicket = request.HttpMethod == "POST" && path == "/internal/session/ticket";
                 bool isSessionWhoami = request.HttpMethod == "POST" && path == "/internal/session/whoami";
                 bool isSessionLogout = request.HttpMethod == "POST" && path == "/internal/session/logout";
-                bool isAccountSearch = request.HttpMethod == "POST" && path == "/internal/accounts/search";
-                bool isFriendList = request.HttpMethod == "POST" && path == "/internal/friends/list";
-                bool isFriendAdd = request.HttpMethod == "POST" && path == "/internal/friends/add";
-                bool isFriendRemove = request.HttpMethod == "POST" && path == "/internal/friends/remove";
+                bool isSocial = request.HttpMethod == "POST" && SocialPaths.Contains(path);
                 bool isEquivalence = request.HttpMethod == "POST" &&
                     AccountServEquivalence.IsEquivalencePath(path);
                 // Public federation metadata: no secret, read-only. The
@@ -271,7 +377,7 @@ namespace BasisAccountServ
                 }
                 if (!isChallenge && !isVerify && !isAdd && !isEquivalence &&
                     !isSessionTicket && !isSessionWhoami && !isSessionLogout &&
-                    !isAccountSearch && !isFriendList && !isFriendAdd && !isFriendRemove)
+                    !isSocial)
                 {
                     WriteJson(context, 404, ErrorJson("Not found."));
                     return;
@@ -297,6 +403,7 @@ namespace BasisAccountServ
                 {
                     int status;
                     string body = AccountServEquivalence.Handle(path, root, out status);
+                    RecordApprovalNotification(path, root, status);
                     WriteJson(context, status, body);
                 }
                 else if (isChallenge)
@@ -309,14 +416,12 @@ namespace BasisAccountServ
                     HandleSessionWhoami(context, root);
                 else if (isSessionLogout)
                     HandleSessionLogout(context, root);
-                else if (isAccountSearch)
-                    HandleAccountSearch(context, root);
-                else if (isFriendList)
-                    HandleFriendList(context, root);
-                else if (isFriendAdd)
-                    HandleFriendChange(context, root, true);
-                else if (isFriendRemove)
-                    HandleFriendChange(context, root, false);
+                else if (isSocial)
+                {
+                    int status;
+                    string body = HandleSocial(path, root, out status);
+                    WriteJson(context, status, body);
+                }
                 else
                     HandleAdd(context, root);
             }
@@ -467,57 +572,1729 @@ namespace BasisAccountServ
             WriteJson(context, 200, JsonSerializer.Serialize(payload));
         }
 
-        private static void HandleAccountSearch(HttpListenerContext context, JsonElement root)
+        private static string HandleAccountSearch(JsonElement root, out int status)
         {
             string account;
             if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
             {
-                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
-                return;
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
             }
             var names = AccountServService.SearchAccounts(GetString(root, "query"), account, 20);
-            var payload = new Dictionary<string, object> { ["accounts"] = names };
-            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["accounts"] = names
+            });
         }
 
-        private static void HandleFriendList(HttpListenerContext context, JsonElement root)
+        private static string HandleFriendList(JsonElement root, out int status)
         {
             string account;
             if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
             {
-                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
-                return;
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
             }
-            var payload = new Dictionary<string, object>
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
             {
                 ["friends"] = AccountServService.ListFriends(account)
-            };
-            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+            });
         }
 
-        private static void HandleFriendChange(HttpListenerContext context, JsonElement root, bool add)
+        private static string HandleFriendChange(JsonElement root, bool add, out int status)
         {
             string account;
             if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
             {
-                WriteJson(context, 401, ErrorJson("Invalid or expired session."));
-                return;
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
             }
+            string target = GetString(root, "account");
+            bool wasFriend = add && !string.IsNullOrWhiteSpace(target) &&
+                AccountServService.ListFriends(account).Any(f =>
+                    string.Equals(f, target.Trim(), StringComparison.OrdinalIgnoreCase));
             string error;
             bool ok = add
-                ? AccountServService.AddFriend(account, GetString(root, "account"), out error)
-                : AccountServService.RemoveFriend(account, GetString(root, "account"), out error);
+                ? AccountServService.AddFriend(account, target, out error)
+                : AccountServService.RemoveFriend(account, target, out error);
             if (!ok)
             {
-                WriteJson(context, 400, ErrorJson(error ?? "Request failed."));
-                return;
+                status = 400;
+                return ErrorJson(error ?? "Request failed.");
             }
-            var payload = new Dictionary<string, object>
+            if (add && !wasFriend)
+            {
+                string canonicalTarget = AccountServService.ListFriends(account)
+                    .FirstOrDefault(f => string.Equals(f, target.Trim(),
+                        StringComparison.OrdinalIgnoreCase));
+                string canonicalAccount;
+                if (!AccountServService.TryGetCanonicalAccountName(account, out canonicalAccount))
+                    canonicalAccount = account;
+                if (canonicalTarget != null)
+                {
+                    AddNotification(canonicalTarget, "friend", canonicalAccount,
+                        canonicalAccount + " さんがあなたをフレンドに追加しました");
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["friends"] = AccountServService.ListFriends(account)
+            });
+        }
+
+        internal static string HandleSocial(string path, JsonElement root, out int status)
+        {
+            switch (path)
+            {
+                case "/internal/accounts/search":
+                    return HandleAccountSearch(root, out status);
+                case "/internal/friends/list":
+                    return HandleFriendList(root, out status);
+                case "/internal/friends/add":
+                    return HandleFriendChange(root, true, out status);
+                case "/internal/friends/remove":
+                    return HandleFriendChange(root, false, out status);
+                case "/internal/friends/presence-targets":
+                    return HandlePresenceTargets(root, out status);
+                case "/internal/invites/create":
+                    return HandleInviteCreate(root, out status);
+                case "/internal/invites/list":
+                    return HandleInviteList(root, out status);
+                case "/internal/invites/revoke":
+                    return HandleInviteRevoke(root, out status);
+                case "/internal/invites/resolve":
+                    return HandleInviteResolve(root, out status);
+                case "/internal/notifications/list":
+                    return HandleNotificationList(root, out status);
+                case "/internal/notifications/read":
+                    return HandleNotificationRead(root, out status);
+                case "/internal/profile/get":
+                    return HandleProfileGet(root, out status);
+                case "/internal/profile/update":
+                    return HandleProfileUpdate(root, out status);
+                case "/internal/blocks/list":
+                    return HandleBlockList(root, out status);
+                case "/internal/blocks/add":
+                    return HandleBlockChange(root, true, out status);
+                case "/internal/blocks/remove":
+                    return HandleBlockChange(root, false, out status);
+                case "/internal/reports/create":
+                    return HandleReportCreate(root, out status);
+                case "/internal/events/create":
+                    return HandleEventCreate(root, out status);
+                case "/internal/events/list":
+                    return HandleEventList(root, out status);
+                case "/internal/events/delete":
+                    return HandleEventDelete(root, out status);
+                case "/internal/events/rsvp":
+                    return HandleEventRsvp(root, out status);
+                default:
+                    status = 404;
+                    return ErrorJson("Not found.");
+            }
+        }
+
+        private static string HandlePresenceTargets(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            var friends = new List<object>();
+            foreach (FriendPresenceTarget target in
+                     AccountServService.ListFriendPresenceTargets(account))
+            {
+                friends.Add(new Dictionary<string, object>
+                {
+                    ["account"] = target.Account,
+                    ["uuid"] = target.Uuid
+                });
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["friends"] = friends
+            });
+        }
+
+        private static string HandleInviteCreate(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+
+            string worldSlug = (GetString(root, "worldSlug") ?? string.Empty).Trim();
+            string worldName = (GetString(root, "worldName") ?? string.Empty).Trim();
+            string address = (GetString(root, "address") ?? string.Empty).Trim();
+            if (!IsValidWorldSlug(worldSlug))
+            {
+                status = 400;
+                return ErrorJson("worldSlug must be 1-64 characters of letters, digits, underscore, or hyphen, starting with a letter or digit.");
+            }
+            if (!IsValidWorldName(worldName))
+            {
+                status = 400;
+                return ErrorJson("worldName must be 1-128 characters without control characters.");
+            }
+            if (!IsValidWorldAddress(address))
+            {
+                status = 400;
+                return ErrorJson("address must be in host:port form with a port between 1 and 65535.");
+            }
+
+            double ttlHours;
+            if (!TryGetInviteTtlHours(root, out ttlHours))
+            {
+                status = 400;
+                return ErrorJson("ttlHours must be a number of hours.");
+            }
+
+            string targetAccount = null;
+            JsonElement targetElement;
+            if (root.TryGetProperty("targetAccount", out targetElement) &&
+                targetElement.ValueKind != JsonValueKind.Null)
+            {
+                if (targetElement.ValueKind != JsonValueKind.String)
+                {
+                    status = 400;
+                    return ErrorJson("targetAccount must be an account name.");
+                }
+                string requestedTarget = targetElement.GetString();
+                if (!string.IsNullOrWhiteSpace(requestedTarget))
+                {
+                    requestedTarget = requestedTarget.Trim();
+                    foreach (string friend in AccountServService.ListFriends(account))
+                    {
+                        if (string.Equals(friend, requestedTarget,
+                                StringComparison.OrdinalIgnoreCase))
+                            targetAccount = friend;
+                    }
+                    if (targetAccount == null)
+                    {
+                        status = 400;
+                        return ErrorJson("targetAccount must be one of your friends.");
+                    }
+                    if (AccountServService.IsBlockedBetween(account, targetAccount))
+                    {
+                        status = 400;
+                        return ErrorJson("targetAccount cannot be invited.");
+                    }
+                }
+            }
+
+            string fromAccount;
+            if (!AccountServService.TryGetCanonicalAccountName(account, out fromAccount))
+                fromAccount = account;
+
+            string token = NewRandomToken(32);
+            Invite invite;
+            lock (Gate)
+            {
+                EnsureInvitesLoadedLocked();
+                bool pruned = PruneInvitesLocked();
+                int active = 0;
+                foreach (Invite existing in Invites.Values)
+                {
+                    if (!existing.Revoked &&
+                        string.Equals(existing.FromAccount, fromAccount,
+                            StringComparison.OrdinalIgnoreCase))
+                        active++;
+                }
+                if (active >= MaxActiveInvitesPerAccount)
+                {
+                    if (pruned) SaveInvitesLocked();
+                    status = 429;
+                    return ErrorJson("Too many active invites. Revoke an invite before creating another.");
+                }
+
+                string id = NewRandomToken(16);
+                while (Invites.ContainsKey(id))
+                    id = NewRandomToken(16);
+                DateTime now = DateTime.UtcNow;
+                DateTime expires = now.AddHours(ttlHours);
+                invite = new Invite
+                {
+                    Id = id,
+                    TokenHash = HashToken(token),
+                    FromAccount = fromAccount,
+                    TargetAccount = targetAccount,
+                    WorldSlug = worldSlug,
+                    WorldName = worldName,
+                    Address = address,
+                    CreatedUtc = now,
+                    ExpiresUtc = new DateTime(
+                        expires.Ticks - expires.Ticks % TimeSpan.TicksPerSecond,
+                        DateTimeKind.Utc),
+                    Revoked = false
+                };
+                Invites[invite.Id] = invite;
+                if (!SaveInvitesLocked())
+                {
+                    Invites.Remove(invite.Id);
+                    status = 500;
+                    return ErrorJson("The invite could not be saved.");
+                }
+            }
+
+            BNL.Log("[AccountServ] Web bridge: account '" + fromAccount +
+                    "' created an invite for world '" + worldSlug + "'" +
+                    (targetAccount == null ? "." : " to account '" + targetAccount + "'."));
+            if (targetAccount != null)
+            {
+                AddNotification(targetAccount, "invite", fromAccount,
+                    fromAccount + " さんが「" + worldName + "」へ招待しました");
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["id"] = invite.Id,
+                ["token"] = token,
+                ["expiresUtc"] = invite.ExpiresUtc,
+                ["worldSlug"] = invite.WorldSlug,
+                ["worldName"] = invite.WorldName,
+                ["address"] = invite.Address,
+                ["targetAccount"] = invite.TargetAccount
+            });
+        }
+
+        private static string HandleInviteList(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+
+            var mine = new List<object>();
+            var incoming = new List<object>();
+            lock (Gate)
+            {
+                EnsureInvitesLoadedLocked();
+                if (PruneInvitesLocked())
+                    SaveInvitesLocked();
+                foreach (Invite invite in Invites.Values
+                             .Where(i => !i.Revoked)
+                             .OrderBy(i => i.CreatedUtc)
+                             .ThenBy(i => i.Id, StringComparer.Ordinal))
+                {
+                    if (string.Equals(invite.FromAccount, account,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        mine.Add(new Dictionary<string, object>
+                        {
+                            ["id"] = invite.Id,
+                            ["worldSlug"] = invite.WorldSlug,
+                            ["worldName"] = invite.WorldName,
+                            ["address"] = invite.Address,
+                            ["targetAccount"] = invite.TargetAccount,
+                            ["expiresUtc"] = invite.ExpiresUtc
+                        });
+                    }
+                    if (invite.TargetAccount != null &&
+                        string.Equals(invite.TargetAccount, account,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        incoming.Add(new Dictionary<string, object>
+                        {
+                            ["id"] = invite.Id,
+                            ["fromAccount"] = invite.FromAccount,
+                            ["worldSlug"] = invite.WorldSlug,
+                            ["worldName"] = invite.WorldName,
+                            ["address"] = invite.Address,
+                            ["expiresUtc"] = invite.ExpiresUtc
+                        });
+                    }
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["mine"] = mine,
+                ["incoming"] = incoming
+            });
+        }
+
+        private static string HandleInviteRevoke(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            if (id.Length == 0)
+            {
+                status = 400;
+                return ErrorJson("id is required.");
+            }
+
+            lock (Gate)
+            {
+                EnsureInvitesLoadedLocked();
+                bool pruned = PruneInvitesLocked();
+                Invite invite;
+                if (!Invites.TryGetValue(id, out invite) ||
+                    !string.Equals(invite.FromAccount, account,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pruned) SaveInvitesLocked();
+                    status = 404;
+                    return ErrorJson("Invite not found.");
+                }
+                if (!invite.Revoked)
+                {
+                    invite.Revoked = true;
+                    if (!SaveInvitesLocked())
+                    {
+                        invite.Revoked = false;
+                        status = 500;
+                        return ErrorJson("The invite could not be saved.");
+                    }
+                }
+                else if (pruned)
+                {
+                    SaveInvitesLocked();
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true
+            });
+        }
+
+        private static string HandleInviteResolve(JsonElement root, out int status)
+        {
+            string token = GetString(root, "token");
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                status = 404;
+                return ErrorJson("Invite not found.");
+            }
+
+            string tokenHash = HashToken(token);
+            lock (Gate)
+            {
+                EnsureInvitesLoadedLocked();
+                if (PruneInvitesLocked())
+                    SaveInvitesLocked();
+                foreach (Invite invite in Invites.Values)
+                {
+                    if (invite.Revoked ||
+                        !string.Equals(invite.TokenHash, tokenHash,
+                            StringComparison.Ordinal))
+                        continue;
+                    status = 200;
+                    return JsonSerializer.Serialize(new Dictionary<string, object>
+                    {
+                        ["fromAccount"] = invite.FromAccount,
+                        ["worldSlug"] = invite.WorldSlug,
+                        ["worldName"] = invite.WorldName,
+                        ["address"] = invite.Address,
+                        ["targetAccount"] = invite.TargetAccount,
+                        ["expiresUtc"] = invite.ExpiresUtc
+                    });
+                }
+            }
+            status = 404;
+            return ErrorJson("Invite not found.");
+        }
+
+        private static string CanonicalAccount(string account)
+        {
+            string canonical;
+            return AccountServService.TryGetCanonicalAccountName(account, out canonical)
+                ? canonical
+                : account;
+        }
+
+        private static void AddNotification(string account, string kind,
+            string fromAccount, string text)
+        {
+            if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(kind))
+                return;
+            lock (Gate)
+            {
+                EnsureNotificationsLoadedLocked();
+                string id = NewRandomToken(16);
+                while (Notifications.Any(n => n.Id == id))
+                    id = NewRandomToken(16);
+                Notifications.Add(new Notification
+                {
+                    Id = id,
+                    Account = account,
+                    Kind = kind,
+                    FromAccount = fromAccount ?? string.Empty,
+                    Text = text ?? string.Empty,
+                    CreatedUtc = DateTime.UtcNow,
+                    Read = false
+                });
+                while (Notifications.Count(n => string.Equals(n.Account, account,
+                           StringComparison.OrdinalIgnoreCase)) >
+                       MaxNotificationsPerAccount)
+                {
+                    Notifications.Remove(Notifications.First(n =>
+                        string.Equals(n.Account, account,
+                            StringComparison.OrdinalIgnoreCase)));
+                }
+                SaveNotificationsLocked();
+            }
+        }
+
+        internal static void RecordApprovalNotification(string path, JsonElement root,
+            int status)
+        {
+            if (status != 200)
+                return;
+            string text;
+            if (path == "/internal/equiv/approve")
+                text = "同等証明の承認が完了しました";
+            else if (path == "/internal/oidc/link/approve")
+                text = "Authentikとの対応付けが完了しました";
+            else
+                return;
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+                return;
+            string canonical = CanonicalAccount(account);
+            AddNotification(canonical, "approval", canonical, text);
+        }
+
+        private static string HandleNotificationList(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            var notifications = new List<object>();
+            int unread = 0;
+            lock (Gate)
+            {
+                EnsureNotificationsLoadedLocked();
+                for (int i = Notifications.Count - 1; i >= 0; i--)
+                {
+                    Notification notification = Notifications[i];
+                    if (!string.Equals(notification.Account, account,
+                            StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!notification.Read)
+                        unread++;
+                    if (notifications.Count < 50)
+                    {
+                        notifications.Add(new Dictionary<string, object>
+                        {
+                            ["id"] = notification.Id,
+                            ["account"] = notification.Account,
+                            ["kind"] = notification.Kind,
+                            ["fromAccount"] = notification.FromAccount,
+                            ["text"] = notification.Text,
+                            ["createdUtc"] = notification.CreatedUtc,
+                            ["read"] = notification.Read
+                        });
+                    }
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["notifications"] = notifications,
+                ["unread"] = unread
+            });
+        }
+
+        private static string HandleNotificationRead(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string id = null;
+            JsonElement idElement;
+            if (root.TryGetProperty("id", out idElement) &&
+                idElement.ValueKind != JsonValueKind.Null)
+            {
+                if (idElement.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(idElement.GetString()))
+                {
+                    status = 400;
+                    return ErrorJson("id must be a notification id.");
+                }
+                id = idElement.GetString().Trim();
+            }
+            lock (Gate)
+            {
+                EnsureNotificationsLoadedLocked();
+                var changed = new List<Notification>();
+                bool found = id == null;
+                foreach (Notification notification in Notifications)
+                {
+                    if (!string.Equals(notification.Account, account,
+                            StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (id != null && notification.Id != id)
+                        continue;
+                    found = true;
+                    if (!notification.Read)
+                    {
+                        notification.Read = true;
+                        changed.Add(notification);
+                    }
+                }
+                if (!found)
+                {
+                    status = 404;
+                    return ErrorJson("Notification not found.");
+                }
+                if (changed.Count > 0 && !SaveNotificationsLocked())
+                {
+                    foreach (Notification notification in changed)
+                        notification.Read = false;
+                    status = 500;
+                    return ErrorJson("The notifications could not be saved.");
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true
+            });
+        }
+
+        private static Dictionary<string, object> ProfilePayload(AccountProfile profile)
+        {
+            return new Dictionary<string, object>
+            {
+                ["account"] = profile.Account,
+                ["displayName"] = profile.DisplayName,
+                ["bio"] = profile.Bio,
+                ["avatarName"] = profile.AvatarName
             };
-            WriteJson(context, 200, JsonSerializer.Serialize(payload));
+        }
+
+        private static string HandleProfileGet(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string target = account;
+            JsonElement accountElement;
+            if (root.TryGetProperty("account", out accountElement) &&
+                accountElement.ValueKind != JsonValueKind.Null)
+            {
+                if (accountElement.ValueKind != JsonValueKind.String)
+                {
+                    status = 400;
+                    return ErrorJson("account must be an account name.");
+                }
+                if (!string.IsNullOrWhiteSpace(accountElement.GetString()))
+                    target = accountElement.GetString().Trim();
+            }
+            string viewer = CanonicalAccount(account);
+            string canonicalTarget;
+            if (!AccountServService.TryGetCanonicalAccountName(target, out canonicalTarget))
+            {
+                status = 403;
+                return ErrorJson("This profile is not visible.");
+            }
+            bool visible = string.Equals(viewer, canonicalTarget,
+                    StringComparison.OrdinalIgnoreCase) ||
+                AccountServService.ListFriends(viewer).Any(f =>
+                    string.Equals(f, canonicalTarget, StringComparison.OrdinalIgnoreCase)) ||
+                AccountServService.ListFriends(canonicalTarget).Any(f =>
+                    string.Equals(f, viewer, StringComparison.OrdinalIgnoreCase));
+            AccountProfile profile;
+            if (!visible ||
+                !AccountServService.TryGetProfile(canonicalTarget, out profile))
+            {
+                status = 403;
+                return ErrorJson("This profile is not visible.");
+            }
+            status = 200;
+            return JsonSerializer.Serialize(ProfilePayload(profile));
+        }
+
+        private static bool TryGetOptionalText(JsonElement root, string name,
+            string current, out string value)
+        {
+            value = current;
+            JsonElement element;
+            if (!root.TryGetProperty(name, out element))
+                return true;
+            if (element.ValueKind == JsonValueKind.Null)
+            {
+                value = string.Empty;
+                return true;
+            }
+            if (element.ValueKind != JsonValueKind.String)
+                return false;
+            value = element.GetString();
+            return true;
+        }
+
+        private static string HandleProfileUpdate(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            AccountProfile current;
+            if (!AccountServService.TryGetProfile(account, out current))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string displayName;
+            string bio;
+            string avatarName;
+            if (!TryGetOptionalText(root, "displayName", current.DisplayName, out displayName) ||
+                !TryGetOptionalText(root, "bio", current.Bio, out bio) ||
+                !TryGetOptionalText(root, "avatarName", current.AvatarName, out avatarName))
+            {
+                status = 400;
+                return ErrorJson("displayName, bio and avatarName must be text.");
+            }
+            string error;
+            if (!AccountServService.UpdateProfile(account, displayName, bio,
+                    avatarName, out error))
+            {
+                status = 400;
+                return ErrorJson(error ?? "Request failed.");
+            }
+            AccountProfile profile;
+            AccountServService.TryGetProfile(account, out profile);
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["profile"] = ProfilePayload(profile)
+            });
+        }
+
+        private static string HandleBlockList(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["blocks"] = AccountServService.ListBlocks(account)
+            });
+        }
+
+        private static string HandleBlockChange(JsonElement root, bool add, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string error;
+            bool ok = add
+                ? AccountServService.AddBlock(account, GetString(root, "account"), out error)
+                : AccountServService.RemoveBlock(account, GetString(root, "account"), out error);
+            if (!ok)
+            {
+                status = 400;
+                return ErrorJson(error ?? "Request failed.");
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["blocks"] = AccountServService.ListBlocks(account)
+            });
+        }
+
+        private static string HandleReportCreate(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string reporter = CanonicalAccount(account);
+            string targetInput = (GetString(root, "account") ?? string.Empty).Trim();
+            string target;
+            if (!AccountServService.TryGetCanonicalAccountName(targetInput, out target))
+            {
+                status = 400;
+                return ErrorJson("Account not found.");
+            }
+            if (string.Equals(reporter, target, StringComparison.OrdinalIgnoreCase))
+            {
+                status = 400;
+                return ErrorJson("You cannot report yourself.");
+            }
+            string reason = (GetString(root, "reason") ?? string.Empty).Trim();
+            if (reason.Length == 0 || !IsValidText(reason, 500, true))
+            {
+                status = 400;
+                return ErrorJson("reason must be 1-500 characters without control characters.");
+            }
+            lock (Gate)
+            {
+                EnsureReportsLoadedLocked();
+                DateTime cutoff = DateTime.UtcNow.AddDays(-1);
+                int recent = Reports.Count(r =>
+                    string.Equals(r.ReporterAccount, reporter,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    r.CreatedUtc > cutoff);
+                if (recent >= MaxReportsPerDay)
+                {
+                    status = 429;
+                    return ErrorJson("Too many reports. Try again later.");
+                }
+                string id = NewRandomToken(16);
+                while (Reports.Any(r => r.Id == id))
+                    id = NewRandomToken(16);
+                var report = new Report
+                {
+                    Id = id,
+                    ReporterAccount = reporter,
+                    TargetAccount = target,
+                    Reason = reason,
+                    CreatedUtc = DateTime.UtcNow
+                };
+                Reports.Add(report);
+                if (!SaveReportsLocked())
+                {
+                    Reports.Remove(report);
+                    status = 500;
+                    return ErrorJson("The report could not be saved.");
+                }
+            }
+            BNL.Log("[AccountServ] Web bridge: account '" + reporter +
+                    "' reported account '" + target + "'.");
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true
+            });
+        }
+
+        private static Dictionary<string, object> EventPayload(WorldEvent worldEvent)
+        {
+            return new Dictionary<string, object>
+            {
+                ["id"] = worldEvent.Id,
+                ["creatorAccount"] = worldEvent.CreatorAccount,
+                ["title"] = worldEvent.Title,
+                ["description"] = worldEvent.Description,
+                ["worldSlug"] = worldEvent.WorldSlug,
+                ["worldName"] = worldEvent.WorldName,
+                ["address"] = worldEvent.Address,
+                ["startsUtc"] = worldEvent.StartsUtc,
+                ["createdUtc"] = worldEvent.CreatedUtc,
+                ["participants"] = new List<string>(worldEvent.Participants)
+            };
+        }
+
+        private static bool TryGetEventStartsUtc(JsonElement root, out DateTime startsUtc)
+        {
+            startsUtc = default(DateTime);
+            string text = GetString(root, "startsUtc");
+            DateTimeOffset parsed;
+            if (string.IsNullOrWhiteSpace(text) ||
+                !DateTimeOffset.TryParse(text.Trim(), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out parsed))
+                return false;
+            DateTime utc = parsed.UtcDateTime;
+            DateTime now = DateTime.UtcNow;
+            if (utc <= now || utc > now.AddDays(90))
+                return false;
+            startsUtc = new DateTime(
+                utc.Ticks - utc.Ticks % TimeSpan.TicksPerSecond,
+                DateTimeKind.Utc);
+            return true;
+        }
+
+        private static string HandleEventCreate(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string creator = CanonicalAccount(account);
+            string title = (GetString(root, "title") ?? string.Empty).Trim();
+            if (title.Length == 0 || !IsValidText(title, 128, false))
+            {
+                status = 400;
+                return ErrorJson("title must be 1-128 characters without control characters.");
+            }
+            string description;
+            if (!TryGetOptionalText(root, "description", string.Empty, out description))
+            {
+                status = 400;
+                return ErrorJson("description must be text.");
+            }
+            description = description.Trim();
+            if (!IsValidText(description, 1000, true))
+            {
+                status = 400;
+                return ErrorJson("description must be at most 1000 characters without control characters.");
+            }
+            string worldSlug = (GetString(root, "worldSlug") ?? string.Empty).Trim();
+            string worldName = (GetString(root, "worldName") ?? string.Empty).Trim();
+            string address = (GetString(root, "address") ?? string.Empty).Trim();
+            if (!IsValidWorldSlug(worldSlug))
+            {
+                status = 400;
+                return ErrorJson("worldSlug must be 1-64 characters of letters, digits, underscore, or hyphen, starting with a letter or digit.");
+            }
+            if (!IsValidWorldName(worldName))
+            {
+                status = 400;
+                return ErrorJson("worldName must be 1-128 characters without control characters.");
+            }
+            if (!IsValidWorldAddress(address))
+            {
+                status = 400;
+                return ErrorJson("address must be in host:port form with a port between 1 and 65535.");
+            }
+            DateTime startsUtc;
+            if (!TryGetEventStartsUtc(root, out startsUtc))
+            {
+                status = 400;
+                return ErrorJson("startsUtc must be a future time within 90 days.");
+            }
+            WorldEvent worldEvent;
+            lock (Gate)
+            {
+                EnsureEventsLoadedLocked();
+                bool pruned = PruneEventsLocked();
+                DateTime now = DateTime.UtcNow;
+                int upcoming = Events.Values.Count(e =>
+                    string.Equals(e.CreatorAccount, creator,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    e.StartsUtc > now);
+                if (upcoming >= MaxUpcomingEventsPerAccount)
+                {
+                    if (pruned) SaveEventsLocked();
+                    status = 429;
+                    return ErrorJson("Too many upcoming events. Delete an event before creating another.");
+                }
+                string id = NewRandomToken(16);
+                while (Events.ContainsKey(id))
+                    id = NewRandomToken(16);
+                worldEvent = new WorldEvent
+                {
+                    Id = id,
+                    CreatorAccount = creator,
+                    Title = title,
+                    Description = description,
+                    WorldSlug = worldSlug,
+                    WorldName = worldName,
+                    Address = address,
+                    StartsUtc = startsUtc,
+                    CreatedUtc = now,
+                    Participants = new List<string> { creator }
+                };
+                Events[worldEvent.Id] = worldEvent;
+                if (!SaveEventsLocked())
+                {
+                    Events.Remove(worldEvent.Id);
+                    status = 500;
+                    return ErrorJson("The event could not be saved.");
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["event"] = EventPayload(worldEvent)
+            });
+        }
+
+        private static string HandleEventList(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            var events = new List<object>();
+            lock (Gate)
+            {
+                EnsureEventsLoadedLocked();
+                if (PruneEventsLocked())
+                    SaveEventsLocked();
+                DateTime now = DateTime.UtcNow;
+                foreach (WorldEvent worldEvent in Events.Values
+                             .Where(e => e.StartsUtc > now)
+                             .OrderBy(e => e.StartsUtc)
+                             .ThenBy(e => e.CreatedUtc)
+                             .ThenBy(e => e.Id, StringComparer.Ordinal))
+                {
+                    events.Add(EventPayload(worldEvent));
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["events"] = events
+            });
+        }
+
+        private static string HandleEventDelete(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            if (id.Length == 0)
+            {
+                status = 400;
+                return ErrorJson("id is required.");
+            }
+            lock (Gate)
+            {
+                EnsureEventsLoadedLocked();
+                bool pruned = PruneEventsLocked();
+                WorldEvent worldEvent;
+                if (!Events.TryGetValue(id, out worldEvent) ||
+                    !string.Equals(worldEvent.CreatorAccount, account,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pruned) SaveEventsLocked();
+                    status = 404;
+                    return ErrorJson("Event not found.");
+                }
+                Events.Remove(id);
+                if (!SaveEventsLocked())
+                {
+                    Events[id] = worldEvent;
+                    status = 500;
+                    return ErrorJson("The event could not be saved.");
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true
+            });
+        }
+
+        private static string HandleEventRsvp(JsonElement root, out int status)
+        {
+            string account;
+            if (!TryGetSessionAccount(GetString(root, "sessionToken"), out account))
+            {
+                status = 401;
+                return ErrorJson("Invalid or expired session.");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            if (id.Length == 0)
+            {
+                status = 400;
+                return ErrorJson("id is required.");
+            }
+            JsonElement joinElement;
+            if (!root.TryGetProperty("join", out joinElement) ||
+                (joinElement.ValueKind != JsonValueKind.True &&
+                 joinElement.ValueKind != JsonValueKind.False))
+            {
+                status = 400;
+                return ErrorJson("join must be true or false.");
+            }
+            bool join = joinElement.GetBoolean();
+            string participant = CanonicalAccount(account);
+            WorldEvent worldEvent;
+            lock (Gate)
+            {
+                EnsureEventsLoadedLocked();
+                bool pruned = PruneEventsLocked();
+                if (!Events.TryGetValue(id, out worldEvent))
+                {
+                    if (pruned) SaveEventsLocked();
+                    status = 404;
+                    return ErrorJson("Event not found.");
+                }
+                if (worldEvent.StartsUtc <= DateTime.UtcNow)
+                {
+                    if (pruned) SaveEventsLocked();
+                    status = 400;
+                    return ErrorJson("This event has already started.");
+                }
+                var previous = new List<string>(worldEvent.Participants);
+                bool present = worldEvent.Participants.Any(p =>
+                    string.Equals(p, participant, StringComparison.OrdinalIgnoreCase));
+                if (join && !present)
+                    worldEvent.Participants.Add(participant);
+                if (!join && present)
+                {
+                    worldEvent.Participants.RemoveAll(p =>
+                        string.Equals(p, participant, StringComparison.OrdinalIgnoreCase));
+                }
+                if (!SaveEventsLocked())
+                {
+                    worldEvent.Participants = previous;
+                    status = 500;
+                    return ErrorJson("The event could not be saved.");
+                }
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["event"] = EventPayload(worldEvent)
+            });
+        }
+
+        private static bool IsValidText(string value, int maxLength, bool allowNewlines)
+        {
+            if (value.Length > maxLength)
+                return false;
+            foreach (char c in value)
+            {
+                if (!char.IsControl(c))
+                    continue;
+                if (allowNewlines && (c == '\n' || c == '\r' || c == '\t'))
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
+        private static string NewRandomToken(int byteCount)
+        {
+            byte[] random = new byte[byteCount];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
+                rng.GetBytes(random);
+            return AccountServEquivalence.Base64UrlEncode(random);
+        }
+
+        private static bool TryGetInviteTtlHours(JsonElement root, out double ttlHours)
+        {
+            ttlHours = 24;
+            JsonElement element;
+            if (!root.TryGetProperty("ttlHours", out element) ||
+                element.ValueKind == JsonValueKind.Null)
+                return true;
+            double parsed;
+            if (element.ValueKind != JsonValueKind.Number ||
+                !element.TryGetDouble(out parsed))
+                return false;
+            ttlHours = Math.Min(168, Math.Max(1, parsed));
+            return true;
+        }
+
+        private static bool IsValidWorldSlug(string slug)
+        {
+            if (string.IsNullOrEmpty(slug) || slug.Length > 64)
+                return false;
+            if (!IsAsciiLetterOrDigit(slug[0]))
+                return false;
+            foreach (char c in slug)
+            {
+                if (!IsAsciiLetterOrDigit(c) && c != '_' && c != '-')
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsValidWorldName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > 128)
+                return false;
+            foreach (char c in name)
+            {
+                if (char.IsControl(c))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsValidWorldAddress(string address)
+        {
+            if (string.IsNullOrEmpty(address) || address.Length > 259)
+                return false;
+            string host;
+            string portText;
+            if (address[0] == '[')
+            {
+                int close = address.IndexOf(']');
+                if (close < 2 || close + 2 > address.Length ||
+                    address[close + 1] != ':')
+                    return false;
+                host = address.Substring(1, close - 1);
+                portText = address.Substring(close + 2);
+                if (!IsValidIpv6Host(host))
+                    return false;
+            }
+            else
+            {
+                int colon = address.LastIndexOf(':');
+                if (colon <= 0 || colon == address.Length - 1)
+                    return false;
+                host = address.Substring(0, colon);
+                portText = address.Substring(colon + 1);
+                if (host.IndexOf(':') >= 0 || !IsValidHostName(host))
+                    return false;
+            }
+            if (portText.Length == 0 || portText.Length > 5)
+                return false;
+            foreach (char c in portText)
+            {
+                if (c < '0' || c > '9')
+                    return false;
+            }
+            int port;
+            return int.TryParse(portText, out port) && port >= 1 && port <= 65535;
+        }
+
+        private static bool IsValidHostName(string host)
+        {
+            if (host.Length == 0 || host.Length > 253 ||
+                host[0] == '.' || host[host.Length - 1] == '.')
+                return false;
+            foreach (string label in host.Split('.'))
+            {
+                if (label.Length == 0 || label.Length > 63 ||
+                    label[0] == '-' || label[label.Length - 1] == '-')
+                    return false;
+                foreach (char c in label)
+                {
+                    if (!IsAsciiLetterOrDigit(c) && c != '_' && c != '-')
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsValidIpv6Host(string host)
+        {
+            if (host.Length == 0 || host.Length > 45 ||
+                host.IndexOf(':') < 0)
+                return false;
+            foreach (char c in host)
+            {
+                bool hex = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'f') ||
+                           (c >= 'A' && c <= 'F');
+                if (!hex && c != ':' && c != '.')
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsAsciiLetterOrDigit(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9');
+        }
+
+        private sealed class PersistedInvites
+        {
+            public int Version { get; set; }
+            public List<PersistedInvite> Invites { get; set; } =
+                new List<PersistedInvite>();
+        }
+
+        private sealed class PersistedInvite
+        {
+            public string Id { get; set; }
+            public string TokenHash { get; set; }
+            public string FromAccount { get; set; }
+            public string TargetAccount { get; set; }
+            public string WorldSlug { get; set; }
+            public string WorldName { get; set; }
+            public string Address { get; set; }
+            public DateTime CreatedUtc { get; set; }
+            public DateTime ExpiresUtc { get; set; }
+            public bool Revoked { get; set; }
+        }
+
+        private static void EnsureInvitesLoadedLocked()
+        {
+            if (_invitesLoaded) return;
+            _invitesLoaded = true;
+            _inviteStatePath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_WEB_INVITE_STATE_PATH",
+                "accountserv-invites.json");
+            if (!File.Exists(_inviteStatePath)) return;
+            try
+            {
+                PersistedInvites state =
+                    JsonSerializer.Deserialize<PersistedInvites>(
+                        File.ReadAllText(_inviteStatePath));
+                if (state == null || state.Invites == null) return;
+                DateTime now = DateTime.UtcNow;
+                bool pruned = false;
+                foreach (PersistedInvite invite in state.Invites)
+                {
+                    if (invite == null ||
+                        string.IsNullOrEmpty(invite.Id) ||
+                        string.IsNullOrEmpty(invite.TokenHash) ||
+                        string.IsNullOrEmpty(invite.FromAccount) ||
+                        string.IsNullOrEmpty(invite.WorldSlug) ||
+                        string.IsNullOrEmpty(invite.WorldName) ||
+                        string.IsNullOrEmpty(invite.Address) ||
+                        invite.ExpiresUtc <= now)
+                    {
+                        pruned = true;
+                        continue;
+                    }
+                    Invites[invite.Id] = new Invite
+                    {
+                        Id = invite.Id,
+                        TokenHash = invite.TokenHash,
+                        FromAccount = invite.FromAccount,
+                        TargetAccount = invite.TargetAccount,
+                        WorldSlug = invite.WorldSlug,
+                        WorldName = invite.WorldName,
+                        Address = invite.Address,
+                        CreatedUtc = invite.CreatedUtc,
+                        ExpiresUtc = invite.ExpiresUtc,
+                        Revoked = invite.Revoked
+                    };
+                }
+                if (pruned)
+                    SaveInvitesLocked();
+                BNL.Log("[AccountServ] Web bridge: loaded " + Invites.Count +
+                        " invite(s) from " + _inviteStatePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved =
+                    AccountServStateFile.PreserveBroken(_inviteStatePath);
+                BNL.LogError("[AccountServ] Web bridge: invite state file " +
+                             _inviteStatePath + " could not be loaded (" +
+                             ex.Message + "); starting with no invites." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " +
+                                   preserved + "."));
+            }
+        }
+
+        private static bool SaveInvitesLocked()
+        {
+            if (_inviteStatePath == null) return false;
+            try
+            {
+                var state = new PersistedInvites { Version = 1 };
+                foreach (Invite invite in Invites.Values
+                             .OrderBy(i => i.CreatedUtc)
+                             .ThenBy(i => i.Id, StringComparer.Ordinal))
+                {
+                    state.Invites.Add(new PersistedInvite
+                    {
+                        Id = invite.Id,
+                        TokenHash = invite.TokenHash,
+                        FromAccount = invite.FromAccount,
+                        TargetAccount = invite.TargetAccount,
+                        WorldSlug = invite.WorldSlug,
+                        WorldName = invite.WorldName,
+                        Address = invite.Address,
+                        CreatedUtc = invite.CreatedUtc,
+                        ExpiresUtc = invite.ExpiresUtc,
+                        Revoked = invite.Revoked
+                    });
+                }
+                AccountServStateFile.WriteAtomic(_inviteStatePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Web bridge: invite state file " +
+                             _inviteStatePath + " could not be saved: " +
+                             ex.Message);
+                return false;
+            }
+        }
+
+        private static bool PruneInvitesLocked()
+        {
+            DateTime now = DateTime.UtcNow;
+            var expired = new List<string>();
+            foreach (KeyValuePair<string, Invite> entry in Invites)
+            {
+                if (entry.Value.ExpiresUtc <= now)
+                    expired.Add(entry.Key);
+            }
+            foreach (string key in expired)
+                Invites.Remove(key);
+            return expired.Count > 0;
+        }
+
+        private sealed class PersistedNotifications
+        {
+            public int Version { get; set; }
+            public List<PersistedNotification> Notifications { get; set; } =
+                new List<PersistedNotification>();
+        }
+
+        private sealed class PersistedNotification
+        {
+            public string Id { get; set; }
+            public string Account { get; set; }
+            public string Kind { get; set; }
+            public string FromAccount { get; set; }
+            public string Text { get; set; }
+            public DateTime CreatedUtc { get; set; }
+            public bool Read { get; set; }
+        }
+
+        private static void EnsureNotificationsLoadedLocked()
+        {
+            if (_notificationsLoaded) return;
+            _notificationsLoaded = true;
+            _notificationStatePath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_WEB_NOTIFICATION_STATE_PATH",
+                "accountserv-notifications.json");
+            if (!File.Exists(_notificationStatePath)) return;
+            try
+            {
+                PersistedNotifications state =
+                    JsonSerializer.Deserialize<PersistedNotifications>(
+                        File.ReadAllText(_notificationStatePath));
+                if (state == null || state.Notifications == null) return;
+                foreach (PersistedNotification notification in state.Notifications)
+                {
+                    if (notification == null ||
+                        string.IsNullOrEmpty(notification.Id) ||
+                        string.IsNullOrEmpty(notification.Account) ||
+                        string.IsNullOrEmpty(notification.Kind))
+                        continue;
+                    Notifications.Add(new Notification
+                    {
+                        Id = notification.Id,
+                        Account = notification.Account,
+                        Kind = notification.Kind,
+                        FromAccount = notification.FromAccount ?? string.Empty,
+                        Text = notification.Text ?? string.Empty,
+                        CreatedUtc = notification.CreatedUtc,
+                        Read = notification.Read
+                    });
+                }
+                BNL.Log("[AccountServ] Web bridge: loaded " + Notifications.Count +
+                        " notification(s) from " + _notificationStatePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved =
+                    AccountServStateFile.PreserveBroken(_notificationStatePath);
+                BNL.LogError("[AccountServ] Web bridge: notification state file " +
+                             _notificationStatePath + " could not be loaded (" +
+                             ex.Message + "); starting with no notifications." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " +
+                                   preserved + "."));
+            }
+        }
+
+        private static bool SaveNotificationsLocked()
+        {
+            if (_notificationStatePath == null) return false;
+            try
+            {
+                var state = new PersistedNotifications { Version = 1 };
+                foreach (Notification notification in Notifications)
+                {
+                    state.Notifications.Add(new PersistedNotification
+                    {
+                        Id = notification.Id,
+                        Account = notification.Account,
+                        Kind = notification.Kind,
+                        FromAccount = notification.FromAccount,
+                        Text = notification.Text,
+                        CreatedUtc = notification.CreatedUtc,
+                        Read = notification.Read
+                    });
+                }
+                AccountServStateFile.WriteAtomic(_notificationStatePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Web bridge: notification state file " +
+                             _notificationStatePath + " could not be saved: " +
+                             ex.Message);
+                return false;
+            }
+        }
+
+        private sealed class PersistedReports
+        {
+            public int Version { get; set; }
+            public List<PersistedReport> Reports { get; set; } =
+                new List<PersistedReport>();
+        }
+
+        private sealed class PersistedReport
+        {
+            public string Id { get; set; }
+            public string ReporterAccount { get; set; }
+            public string TargetAccount { get; set; }
+            public string Reason { get; set; }
+            public DateTime CreatedUtc { get; set; }
+        }
+
+        private static void EnsureReportsLoadedLocked()
+        {
+            if (_reportsLoaded) return;
+            _reportsLoaded = true;
+            _reportStatePath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_WEB_REPORT_STATE_PATH",
+                "accountserv-reports.json");
+            if (!File.Exists(_reportStatePath)) return;
+            try
+            {
+                PersistedReports state =
+                    JsonSerializer.Deserialize<PersistedReports>(
+                        File.ReadAllText(_reportStatePath));
+                if (state == null || state.Reports == null) return;
+                foreach (PersistedReport report in state.Reports)
+                {
+                    if (report == null ||
+                        string.IsNullOrEmpty(report.Id) ||
+                        string.IsNullOrEmpty(report.ReporterAccount) ||
+                        string.IsNullOrEmpty(report.TargetAccount) ||
+                        string.IsNullOrEmpty(report.Reason))
+                        continue;
+                    Reports.Add(new Report
+                    {
+                        Id = report.Id,
+                        ReporterAccount = report.ReporterAccount,
+                        TargetAccount = report.TargetAccount,
+                        Reason = report.Reason,
+                        CreatedUtc = report.CreatedUtc
+                    });
+                }
+                BNL.Log("[AccountServ] Web bridge: loaded " + Reports.Count +
+                        " report(s) from " + _reportStatePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved =
+                    AccountServStateFile.PreserveBroken(_reportStatePath);
+                BNL.LogError("[AccountServ] Web bridge: report state file " +
+                             _reportStatePath + " could not be loaded (" +
+                             ex.Message + "); starting with no reports." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " +
+                                   preserved + "."));
+            }
+        }
+
+        private static bool SaveReportsLocked()
+        {
+            if (_reportStatePath == null) return false;
+            try
+            {
+                var state = new PersistedReports { Version = 1 };
+                foreach (Report report in Reports)
+                {
+                    state.Reports.Add(new PersistedReport
+                    {
+                        Id = report.Id,
+                        ReporterAccount = report.ReporterAccount,
+                        TargetAccount = report.TargetAccount,
+                        Reason = report.Reason,
+                        CreatedUtc = report.CreatedUtc
+                    });
+                }
+                AccountServStateFile.WriteAtomic(_reportStatePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Web bridge: report state file " +
+                             _reportStatePath + " could not be saved: " +
+                             ex.Message);
+                return false;
+            }
+        }
+
+        private sealed class PersistedEvents
+        {
+            public int Version { get; set; }
+            public List<PersistedEvent> Events { get; set; } =
+                new List<PersistedEvent>();
+        }
+
+        private sealed class PersistedEvent
+        {
+            public string Id { get; set; }
+            public string CreatorAccount { get; set; }
+            public string Title { get; set; }
+            public string Description { get; set; }
+            public string WorldSlug { get; set; }
+            public string WorldName { get; set; }
+            public string Address { get; set; }
+            public DateTime StartsUtc { get; set; }
+            public DateTime CreatedUtc { get; set; }
+            public List<string> Participants { get; set; } = new List<string>();
+        }
+
+        private static void EnsureEventsLoadedLocked()
+        {
+            if (_eventsLoaded) return;
+            _eventsLoaded = true;
+            _eventStatePath = AccountServStateFile.ResolvePath(
+                "ACCOUNTSERV_WEB_EVENT_STATE_PATH",
+                "accountserv-events.json");
+            if (!File.Exists(_eventStatePath)) return;
+            try
+            {
+                PersistedEvents state =
+                    JsonSerializer.Deserialize<PersistedEvents>(
+                        File.ReadAllText(_eventStatePath));
+                if (state == null || state.Events == null) return;
+                foreach (PersistedEvent worldEvent in state.Events)
+                {
+                    if (worldEvent == null ||
+                        string.IsNullOrEmpty(worldEvent.Id) ||
+                        string.IsNullOrEmpty(worldEvent.CreatorAccount) ||
+                        string.IsNullOrEmpty(worldEvent.Title) ||
+                        string.IsNullOrEmpty(worldEvent.WorldSlug) ||
+                        string.IsNullOrEmpty(worldEvent.WorldName) ||
+                        string.IsNullOrEmpty(worldEvent.Address))
+                        continue;
+                    Events[worldEvent.Id] = new WorldEvent
+                    {
+                        Id = worldEvent.Id,
+                        CreatorAccount = worldEvent.CreatorAccount,
+                        Title = worldEvent.Title,
+                        Description = worldEvent.Description ?? string.Empty,
+                        WorldSlug = worldEvent.WorldSlug,
+                        WorldName = worldEvent.WorldName,
+                        Address = worldEvent.Address,
+                        StartsUtc = worldEvent.StartsUtc,
+                        CreatedUtc = worldEvent.CreatedUtc,
+                        Participants = worldEvent.Participants == null
+                            ? new List<string>()
+                            : new List<string>(worldEvent.Participants)
+                    };
+                }
+                if (PruneEventsLocked())
+                    SaveEventsLocked();
+                BNL.Log("[AccountServ] Web bridge: loaded " + Events.Count +
+                        " event(s) from " + _eventStatePath + ".");
+            }
+            catch (Exception ex)
+            {
+                string preserved =
+                    AccountServStateFile.PreserveBroken(_eventStatePath);
+                BNL.LogError("[AccountServ] Web bridge: event state file " +
+                             _eventStatePath + " could not be loaded (" +
+                             ex.Message + "); starting with no events." +
+                             (preserved == null
+                                 ? " The file was left untouched."
+                                 : " The unreadable file was moved to " +
+                                   preserved + "."));
+            }
+        }
+
+        private static bool SaveEventsLocked()
+        {
+            if (_eventStatePath == null) return false;
+            try
+            {
+                var state = new PersistedEvents { Version = 1 };
+                foreach (WorldEvent worldEvent in Events.Values
+                             .OrderBy(e => e.StartsUtc)
+                             .ThenBy(e => e.Id, StringComparer.Ordinal))
+                {
+                    state.Events.Add(new PersistedEvent
+                    {
+                        Id = worldEvent.Id,
+                        CreatorAccount = worldEvent.CreatorAccount,
+                        Title = worldEvent.Title,
+                        Description = worldEvent.Description,
+                        WorldSlug = worldEvent.WorldSlug,
+                        WorldName = worldEvent.WorldName,
+                        Address = worldEvent.Address,
+                        StartsUtc = worldEvent.StartsUtc,
+                        CreatedUtc = worldEvent.CreatedUtc,
+                        Participants = new List<string>(worldEvent.Participants)
+                    });
+                }
+                AccountServStateFile.WriteAtomic(_eventStatePath,
+                    JsonSerializer.Serialize(state,
+                        new JsonSerializerOptions { WriteIndented = true }));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError("[AccountServ] Web bridge: event state file " +
+                             _eventStatePath + " could not be saved: " +
+                             ex.Message);
+                return false;
+            }
+        }
+
+        private static bool PruneEventsLocked()
+        {
+            DateTime cutoff = DateTime.UtcNow.AddDays(-7);
+            var expired = new List<string>();
+            foreach (KeyValuePair<string, WorldEvent> entry in Events)
+            {
+                if (entry.Value.StartsUtc < cutoff)
+                    expired.Add(entry.Key);
+            }
+            foreach (string key in expired)
+                Events.Remove(key);
+            return expired.Count > 0;
+        }
+
+        internal static void ResetSocialStateForTests()
+        {
+            lock (Gate)
+            {
+                Invites.Clear();
+                _invitesLoaded = false;
+                _inviteStatePath = null;
+                Notifications.Clear();
+                _notificationsLoaded = false;
+                _notificationStatePath = null;
+                Reports.Clear();
+                _reportsLoaded = false;
+                _reportStatePath = null;
+                Events.Clear();
+                _eventsLoaded = false;
+                _eventStatePath = null;
+            }
         }
 
         internal static long SessionTtlSecondsInternal
