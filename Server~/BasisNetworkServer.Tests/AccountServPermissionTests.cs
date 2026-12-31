@@ -489,6 +489,79 @@ namespace BasisAccountServ.Server.Tests
                          "library.hide");
         }
 
+        [Fact]
+        public void RoleChangesSyncToWorldGroups()
+        {
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            GrantGlobalModerator();
+            Assert.True(manager.IsInGroup(ModUuid, "moderator"));
+            Assert.False(manager.IsInGroup(ModUuid, "admin"));
+
+            Handle("/internal/roles/set", RoleBody("admin_01", "mod_01",
+                "*", "member", "step down"), out int status);
+            Assert.Equal(200, status);
+            Assert.False(manager.IsInGroup(ModUuid, "moderator"));
+            Assert.False(manager.IsInGroup(ModUuid, "admin"));
+        }
+
+        [Fact]
+        public void WorldGroupsImportIntoLedgerAtStartup()
+        {
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            manager.AddUserToGroup(AliceUuid, "admin");
+            manager.AddUserToGroup(BobUuid, "moderator");
+
+            AccountServPermissions.Initialize();
+
+            JsonElement alice = Handle("/internal/roles/get",
+                Body("account", "alice_01"), out int status);
+            Assert.Equal(200, status);
+            Assert.Equal("admin", alice.GetProperty("worlds")
+                .GetProperty("sankaku").GetString());
+            JsonElement bob = Handle("/internal/roles/get",
+                Body("account", "bob_01"), out status);
+            Assert.Equal("moderator", bob.GetProperty("worlds")
+                .GetProperty("sankaku").GetString());
+            Assert.True(manager.IsInGroup(AliceUuid, "admin"));
+            Assert.False(manager.IsInGroup(AliceUuid, "moderator"));
+        }
+
+        [Fact]
+        public void HigherRoleWinsWhenLedgerAndWorldDisagree()
+        {
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            Handle("/internal/roles/set", RoleBody("admin_01", "alice_01",
+                "sankaku", "moderator", "daily work"), out int status);
+            Assert.Equal(200, status);
+            manager.AddUserToGroup(AliceUuid, "admin");
+
+            AccountServPermissions.Initialize();
+
+            JsonElement alice = Handle("/internal/roles/get",
+                Body("account", "alice_01"), out status);
+            Assert.Equal("admin", alice.GetProperty("worlds")
+                .GetProperty("sankaku").GetString());
+            Assert.True(manager.IsInGroup(AliceUuid, "admin"));
+        }
+
+        [Fact]
+        public void ImportedRoleLowersWhenWorldGroupIsRemoved()
+        {
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            manager.AddUserToGroup(AliceUuid, "moderator");
+            AccountServPermissions.Initialize();
+            manager.RemoveUserFromGroup(AliceUuid, "moderator");
+
+            AccountServPermissions.Initialize();
+
+            JsonElement alice = Handle("/internal/roles/get",
+                Body("account", "alice_01"), out int status);
+            Assert.Equal(200, status);
+            Assert.False(alice.GetProperty("worlds")
+                .TryGetProperty("sankaku", out JsonElement _));
+            Assert.False(manager.IsInGroup(AliceUuid, "moderator"));
+        }
+
         private static void WriteLibraryItem(string folder, string fileName,
             string url, int mode)
         {

@@ -334,10 +334,28 @@ administrator. Items uploaded before owner recording existed have
 `ownerAccount: null` and only a moderator or administrator can hide
 them.
 
-Roles in this ledger govern the web dashboard and AccountServ. They
-do not rewrite a world's `permissions.xml`; in-world permission
-groups stay managed through Basis' own permission setup and the
-operator role action described above.
+Roles in this ledger are synchronized with this world's
+`permissions.xml` groups (`admin` and `moderator`) for the account's
+owner DID:
+
+- A role change on the web is written to this world's groups at once.
+  A server-wide role applies to every world that runs AccountServ with
+  its own `ACCOUNTSERV_WORLD_SLUG`; a role for another world is not
+  written by this process.
+- At startup, groups already in `permissions.xml` are imported into
+  the ledger as roles for this world. Hand edits to the file are
+  picked up at the next restart; do not edit it while the server is
+  running, because Basis keeps the groups in memory and saves them
+  back.
+- When the ledger and `permissions.xml` disagree, the higher role
+  wins, so an upgrade never removes an administrator. Lowering a
+  role is done from the web, or by removing the group for a role that
+  was imported from `permissions.xml`.
+- Accounts named in `ACCOUNTSERV_ADMIN_ACCOUNTS` are web
+  administrators only and are not written to `permissions.xml`.
+- Set `ACCOUNTSERV_PERMISSIONS_XML_SYNC=0` to turn synchronization
+  off. Without `ACCOUNTSERV_WORLD_SLUG`, synchronization does not
+  run.
 
 ### Equivalence credentials
 

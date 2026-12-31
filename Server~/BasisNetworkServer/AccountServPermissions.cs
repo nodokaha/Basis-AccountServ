@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Basis.Network.Core;
+using BasisPermissions;
 
 namespace BasisAccountServ
 {
@@ -79,6 +80,7 @@ namespace BasisAccountServ
             public string Account { get; set; }
             public string Scope { get; set; }
             public string Role { get; set; }
+            public string Source { get; set; }
             public string UpdatedBy { get; set; }
             public string Reason { get; set; }
             public DateTime? UpdatedUtc { get; set; }
@@ -113,6 +115,7 @@ namespace BasisAccountServ
                 EnsureLoadedLocked();
                 EnsureAuditLoadedLocked();
                 PruneExpiredSuspensionsLocked();
+                SyncWithWorldLocked();
             }
         }
 
@@ -344,6 +347,8 @@ namespace BasisAccountServ
                     roleLevel == MemberLevel ? "role.revoke" : "role.grant",
                     target, scope, reason,
                     currentRole + " -> " + normalizedRole);
+                if (scope == GlobalScope || scope == _worldSlug)
+                    SyncAccountToWorldLocked(target);
                 return true;
             }
         }
@@ -510,6 +515,158 @@ namespace BasisAccountServ
             }
         }
 
+        internal static void SyncFromWorld(string uuid)
+        {
+            lock (Gate)
+            {
+                EnsureLoadedLocked();
+                if (!SyncEnabledLocked())
+                    return;
+                string account = FindAccountByUuidLocked(uuid);
+                if (account == null)
+                    return;
+                ImportAccountFromWorldLocked(account);
+                SyncAccountToWorldLocked(account);
+            }
+        }
+
+        private static bool SyncEnabledLocked()
+        {
+            if (string.IsNullOrEmpty(_worldSlug))
+                return false;
+            string setting = Environment.GetEnvironmentVariable(
+                "ACCOUNTSERV_PERMISSIONS_XML_SYNC");
+            return !string.Equals((setting ?? string.Empty).Trim(), "0",
+                StringComparison.Ordinal);
+        }
+
+        private static void SyncWithWorldLocked()
+        {
+            if (!SyncEnabledLocked())
+                return;
+            foreach (string account in AccountServService.ListAccounts())
+                ImportAccountFromWorldLocked(account);
+            foreach (string account in AccountServService.ListAccounts())
+                SyncAccountToWorldLocked(account);
+        }
+
+        private static string FindAccountByUuidLocked(string uuid)
+        {
+            if (string.IsNullOrWhiteSpace(uuid))
+                return null;
+            foreach (string account in AccountServService.ListAccounts())
+            {
+                string ownerUuid;
+                if (AccountServService.TryGetAccountOwnerUuid(account,
+                        out ownerUuid) &&
+                    string.Equals(ownerUuid, uuid.Trim(),
+                        StringComparison.OrdinalIgnoreCase))
+                    return account;
+            }
+            return null;
+        }
+
+        private static int WorldLevelLocked(string uuid)
+        {
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            if (manager.IsInGroup(uuid, "admin"))
+                return AdminLevel;
+            if (manager.IsInGroup(uuid, "moderator"))
+                return ModeratorLevel;
+            return MemberLevel;
+        }
+
+        private static void ImportAccountFromWorldLocked(string account)
+        {
+            string uuid;
+            if (!AccountServService.TryGetAccountOwnerUuid(account, out uuid) ||
+                string.IsNullOrWhiteSpace(uuid))
+                return;
+            int worldLevel = WorldLevelLocked(uuid);
+            RoleEntry current = FindRoleLocked(account, _worldSlug);
+            int currentLevel = current == null
+                ? MemberLevel
+                : LevelOf(current.Role);
+            if (worldLevel == currentLevel)
+                return;
+            if (worldLevel < currentLevel &&
+                (current == null || current.Source != "permissions.xml"))
+                return;
+            List<RoleEntry> before = Roles.Select(CopyRole).ToList();
+            if (worldLevel == MemberLevel)
+            {
+                Roles.Remove(current);
+            }
+            else if (current != null)
+            {
+                current.Role = RoleName(worldLevel);
+                current.Source = "permissions.xml";
+                current.UpdatedBy = "permissions.xml";
+                current.Reason = "Imported from permissions.xml.";
+                current.UpdatedUtc = Now();
+            }
+            else
+            {
+                Roles.Add(new RoleEntry
+                {
+                    Account = account,
+                    Scope = _worldSlug,
+                    Role = RoleName(worldLevel),
+                    Source = "permissions.xml",
+                    UpdatedBy = "permissions.xml",
+                    Reason = "Imported from permissions.xml.",
+                    UpdatedUtc = Now()
+                });
+            }
+            if (!SaveStateLocked())
+            {
+                Roles.Clear();
+                Roles.AddRange(before);
+                BNL.LogError("[AccountServ] Permissions: imported role for " +
+                             account + " could not be saved.");
+                return;
+            }
+            AppendAuditLocked("permissions.xml", "role.sync.import",
+                account, _worldSlug, "Imported from permissions.xml.",
+                RoleName(currentLevel) + " -> " + RoleName(worldLevel));
+        }
+
+        private static void SyncAccountToWorldLocked(string account)
+        {
+            if (!SyncEnabledLocked())
+                return;
+            string uuid;
+            if (!AccountServService.TryGetAccountOwnerUuid(account, out uuid) ||
+                string.IsNullOrWhiteSpace(uuid))
+                return;
+            int level = LedgerLevelLocked(account);
+            var manager = PermissionManager.PermissionIntegration.Manager;
+            if (level >= AdminLevel)
+            {
+                manager.AddUserToGroup(uuid, "admin");
+                manager.RemoveUserFromGroup(uuid, "moderator");
+            }
+            else if (level >= ModeratorLevel)
+            {
+                manager.RemoveUserFromGroup(uuid, "admin");
+                manager.AddUserToGroup(uuid, "moderator");
+            }
+            else
+            {
+                manager.RemoveUserFromGroup(uuid, "admin");
+                manager.RemoveUserFromGroup(uuid, "moderator");
+            }
+        }
+
+        private static int LedgerLevelLocked(string account)
+        {
+            RoleEntry global = FindRoleLocked(account, GlobalScope);
+            RoleEntry world = FindRoleLocked(account, _worldSlug);
+            return Math.Max(
+                global == null ? MemberLevel : LevelOf(global.Role),
+                world == null ? MemberLevel : LevelOf(world.Role));
+        }
+
         private static bool CanSuspendLocked(string actor, string target,
             string scope, out int status, out string error)
         {
@@ -666,7 +823,9 @@ namespace BasisAccountServ
                             Account = role.Account.Trim(),
                             Scope = role.Scope.Trim(),
                             Role = RoleName(level),
-                            Source = "ledger",
+                            Source = string.IsNullOrWhiteSpace(role.Source)
+                                ? "ledger"
+                                : role.Source.Trim(),
                             UpdatedBy = role.UpdatedBy ?? string.Empty,
                             Reason = role.Reason ?? string.Empty,
                             UpdatedUtc = role.UpdatedUtc
@@ -728,6 +887,7 @@ namespace BasisAccountServ
                         Account = entry.Account,
                         Scope = entry.Scope,
                         Role = entry.Role,
+                        Source = entry.Source,
                         UpdatedBy = entry.UpdatedBy,
                         Reason = entry.Reason,
                         UpdatedUtc = entry.UpdatedUtc
