@@ -124,8 +124,8 @@ namespace BasisAccountServ
         }
         private sealed class IssuedRecord
         {
-            public string Jti, Account, Amr;
-            public long ExpUnix;
+            public string Jti, Account, Amr, Scope, Did;
+            public long IatUnix, ExpUnix;
         }
         private sealed class Challenge
         {
@@ -320,6 +320,7 @@ namespace BasisAccountServ
                 case "/internal/equiv/reject": return DecideRequest(root, false, out status);
                 case "/internal/equiv/claim": return Claim(root, out status);
                 case "/internal/equiv/revoke": return Revoke(root, out status);
+                case "/internal/equiv/sessions": return ListSessions(root, out status);
                 case "/internal/equiv/present/challenge": return PresentChallenge(root, out status);
                 case "/internal/equiv/present": return Present(root, out status);
                 case "/internal/equiv/audit": return AuditFor(root, out status);
@@ -486,6 +487,7 @@ namespace BasisAccountServ
                 Issued[jti] = new IssuedRecord
                 {
                     Jti = jti, Account = r.Account, Amr = amr,
+                    Scope = granted, Did = r.PresentedDid, IatUnix = now,
                     ExpUnix = now + CredentialTtlSeconds,
                 };
                 AddAuditLocked("issue", r.Account,
@@ -539,6 +541,41 @@ namespace BasisAccountServ
                     ["expiresInSeconds"] = CredentialTtlSeconds,
                 });
             }
+        }
+
+        private static string ListSessions(JsonElement root, out int status)
+        {
+            string account, amr;
+            if (!SessionOf(root, out account, out amr))
+            {
+                status = 401;
+                return Error("Invalid or expired session.");
+            }
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var sessions = new List<Dictionary<string, object>>();
+            lock (Gate)
+            {
+                PruneLocked();
+                foreach (IssuedRecord rec in Issued.Values)
+                {
+                    if (!SameAccount(rec.Account, account) ||
+                        Revoked.Contains(rec.Jti) || rec.ExpUnix <= now) continue;
+                    sessions.Add(new Dictionary<string, object>
+                    {
+                        ["jti"] = rec.Jti,
+                        ["scope"] = rec.Scope ?? "",
+                        ["amr"] = rec.Amr ?? "",
+                        ["did"] = rec.Did == null ? "" : ShortDid(rec.Did),
+                        ["issuedAtUnix"] = rec.IatUnix,
+                        ["expiresAtUnix"] = rec.ExpUnix,
+                    });
+                }
+            }
+            sessions.Sort((a, b) =>
+                ((long)b["expiresAtUnix"]).CompareTo((long)a["expiresAtUnix"]));
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            { ["ok"] = true, ["sessions"] = sessions });
         }
 
         private static string Revoke(JsonElement root, out int status)
@@ -1318,6 +1355,9 @@ namespace BasisAccountServ
             public string Jti { get; set; }
             public string Account { get; set; }
             public string Amr { get; set; }
+            public string Scope { get; set; }
+            public string Did { get; set; }
+            public long IatUnix { get; set; }
             public long ExpUnix { get; set; }
         }
         private sealed class PersistedShadow
@@ -1360,7 +1400,9 @@ namespace BasisAccountServ
                         Issued[rec.Jti] = new IssuedRecord
                         {
                             Jti = rec.Jti, Account = rec.Account,
-                            Amr = rec.Amr ?? "", ExpUnix = rec.ExpUnix,
+                            Amr = rec.Amr ?? "", Scope = rec.Scope ?? "",
+                            Did = rec.Did, IatUnix = rec.IatUnix,
+                            ExpUnix = rec.ExpUnix,
                         };
                     }
                 if (state.Revoked != null)
@@ -1417,7 +1459,8 @@ namespace BasisAccountServ
                     state.Issued.Add(new PersistedIssued
                     {
                         Jti = rec.Jti, Account = rec.Account,
-                        Amr = rec.Amr, ExpUnix = rec.ExpUnix,
+                        Amr = rec.Amr, Scope = rec.Scope, Did = rec.Did,
+                        IatUnix = rec.IatUnix, ExpUnix = rec.ExpUnix,
                     });
                 state.Revoked.AddRange(Revoked);
                 foreach (ShadowAccount shadow in Shadows.Values)
