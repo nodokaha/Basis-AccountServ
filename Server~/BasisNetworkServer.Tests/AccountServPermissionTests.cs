@@ -38,6 +38,8 @@ namespace BasisAccountServ.Server.Tests
 
         private readonly string _directory;
         private readonly string _database;
+        private readonly Configuration _savedConfiguration;
+        private readonly string _savedConfigurationPath;
         private readonly Dictionary<string, string> _savedEnvironment =
             new Dictionary<string, string>();
 
@@ -73,6 +75,16 @@ namespace BasisAccountServ.Server.Tests
                 Path.Combine(_directory, "accountserv-library.json"));
             BasisNetworking.InitialData.BasisDefaultLibraryLoader
                 .LoadedItems.Clear();
+            _savedConfiguration = NetworkServer.Configuration;
+            _savedConfigurationPath = Configuration.DefaultPathForTests;
+            NetworkServer.Configuration = new Configuration
+            {
+                ServerMotd = "welcome"
+            };
+            Configuration.DefaultPathForTests =
+                Path.Combine(_directory, "config.xml");
+            BasisNetworkServer.Security.BasisPlayerModeration
+                .ResetForTests();
 
             PermissionManager.PermissionIntegration.Manager = new FakePermissionManager();
             AccountServWebBridge.ResetSessionsForTests();
@@ -89,6 +101,10 @@ namespace BasisAccountServ.Server.Tests
         {
             AccountServWebBridge.ResetSessionsForTests();
             AccountServWebBridge.ResetSocialStateForTests();
+            NetworkServer.Configuration = _savedConfiguration;
+            Configuration.DefaultPathForTests = _savedConfigurationPath;
+            BasisNetworkServer.Security.BasisPlayerModeration
+                .ResetForTests();
             foreach (KeyValuePair<string, string> entry in _savedEnvironment)
                 Environment.SetEnvironmentVariable(entry.Key, entry.Value);
             try { Directory.Delete(_directory, true); } catch { }
@@ -429,18 +445,18 @@ namespace BasisAccountServ.Server.Tests
                     item.GetProperty("id").GetString() == "avatar_alice.xml")
                 .GetProperty("canHide").GetBoolean());
 
-            Handle("/internal/library/hide", LibraryHideBody("bob_01",
+            Handle("/internal/library/hide", LibraryActionBody("bob_01",
                 "avatar_alice.xml", "not mine"), out status);
             Assert.Equal(403, status);
-            Handle("/internal/library/hide", LibraryHideBody("bob_01",
+            Handle("/internal/library/hide", LibraryActionBody("bob_01",
                 "world_unknown.xml", "unknown owner"), out status);
             Assert.Equal(403, status);
-            Handle("/internal/library/hide", LibraryHideBody("alice_01",
+            Handle("/internal/library/hide", LibraryActionBody("alice_01",
                 "avatar_alice.xml", null), out status);
             Assert.Equal(400, status);
 
             JsonElement hidden = Handle("/internal/library/hide",
-                LibraryHideBody("alice_01", "avatar_alice.xml", "my item"),
+                LibraryActionBody("alice_01", "avatar_alice.xml", "my item"),
                 out status);
             Assert.Equal(200, status);
             Assert.True(hidden.GetProperty("item")
@@ -467,10 +483,10 @@ namespace BasisAccountServ.Server.Tests
                         "avatar_alice.xml" &&
                         item.GetProperty("hidden").GetBoolean());
 
-            Handle("/internal/library/hide", LibraryHideBody("mod_01",
+            Handle("/internal/library/hide", LibraryActionBody("mod_01",
                 "world_unknown.xml", "no owner on record"), out status);
             Assert.Equal(200, status);
-            Handle("/internal/library/hide", LibraryHideBody("mod_01",
+            Handle("/internal/library/hide", LibraryActionBody("mod_01",
                 "prop_bob.xml", "rule violation"), out status);
             Assert.Equal(200, status);
 
@@ -562,6 +578,262 @@ namespace BasisAccountServ.Server.Tests
             Assert.False(manager.IsInGroup(AliceUuid, "moderator"));
         }
 
+        [Fact]
+        public void KickRequiresModeratorAndRefusesSelf()
+        {
+            GrantGlobalModerator();
+            var moderation =
+                BasisNetworkServer.Security.BasisPlayerModeration.Kicks;
+
+            Handle("/internal/players/kick", KickBody("alice_01", BobUuid,
+                "spam"), out int status);
+            Assert.Equal(403, status);
+            Assert.Empty(moderation);
+
+            Handle("/internal/players/kick", KickBody("mod_01", BobUuid,
+                null), out status);
+            Assert.Equal(400, status);
+            Assert.Empty(moderation);
+
+            Handle("/internal/players/kick", KickBody("mod_01", ModUuid,
+                "self"), out status);
+            Assert.Equal(403, status);
+            Assert.Empty(moderation);
+
+            JsonElement kicked = Handle("/internal/players/kick",
+                KickBody("mod_01", BobUuid, "spam"), out status);
+            Assert.Equal(200, status);
+            Assert.True(kicked.GetProperty("ok").GetBoolean());
+            Assert.Equal(BobUuid, kicked.GetProperty("uuid").GetString());
+            Assert.Single(moderation);
+            Assert.Equal(BobUuid, moderation[0].Uuid);
+            Assert.Equal("spam", moderation[0].Reason);
+
+            JsonElement audit = Handle("/internal/audit/list",
+                Body("actor", "admin_01"), out status);
+            Assert.Contains(audit.GetProperty("entries").EnumerateArray(),
+                entry => entry.GetProperty("action").GetString() ==
+                         "player.kick" &&
+                         entry.GetProperty("target").GetString() == BobUuid);
+
+            BasisNetworkServer.Security.BasisPlayerModeration
+                .KickHandlerForTests = (uuid, reason) => "Player not found.";
+            JsonElement missing = Handle("/internal/players/kick",
+                KickBody("mod_01", CarolUuid, "spam"), out status);
+            Assert.Equal(404, status);
+            Assert.Equal("Player not found.",
+                missing.GetProperty("error").GetString());
+
+            BasisNetworkServer.Security.BasisPlayerModeration
+                .KickHandlerForTests = (uuid, reason) =>
+                    "That player is protected.";
+            Handle("/internal/players/kick", KickBody("mod_01", CarolUuid,
+                "spam"), out status);
+            Assert.Equal(403, status);
+        }
+
+        [Fact]
+        public void MotdReadsForModeratorAndWritesForAdministrator()
+        {
+            GrantGlobalModerator();
+
+            Handle("/internal/motd/get", Body("actor", "alice_01"),
+                out int status);
+            Assert.Equal(403, status);
+
+            JsonElement current = Handle("/internal/motd/get",
+                Body("actor", "mod_01"), out status);
+            Assert.Equal(200, status);
+            Assert.Equal("welcome", current.GetProperty("motd").GetString());
+
+            Handle("/internal/motd/set", MotdBody("mod_01", "hello",
+                "update"), out status);
+            Assert.Equal(403, status);
+            Assert.Equal("welcome", NetworkServer.Configuration.ServerMotd);
+
+            Handle("/internal/motd/set", MotdBody("admin_01",
+                new string('a', 257), "update"), out status);
+            Assert.Equal(400, status);
+            Assert.Equal("welcome", NetworkServer.Configuration.ServerMotd);
+
+            Handle("/internal/motd/set", MotdBody("admin_01",
+                "hello\tworld", "update"), out status);
+            Assert.Equal(400, status);
+
+            JsonElement updated = Handle("/internal/motd/set",
+                MotdBody("admin_01", "hello\nworld", "update"), out status);
+            Assert.Equal(200, status);
+            Assert.True(updated.GetProperty("ok").GetBoolean());
+            Assert.Equal("hello\nworld",
+                updated.GetProperty("motd").GetString());
+            Assert.Equal("hello\nworld",
+                NetworkServer.Configuration.ServerMotd);
+            Assert.Equal("hello\nworld", File.ReadAllText(
+                Configuration.DefaultPathForTests));
+
+            current = Handle("/internal/motd/get", Body("actor", "mod_01"),
+                out status);
+            Assert.Equal("hello\nworld",
+                current.GetProperty("motd").GetString());
+
+            JsonElement audit = Handle("/internal/audit/list",
+                Body("actor", "admin_01"), out status);
+            Assert.Contains(audit.GetProperty("entries").EnumerateArray(),
+                entry => entry.GetProperty("action").GetString() ==
+                         "server.motd" &&
+                         entry.GetProperty("detail").GetString() ==
+                         "hello\nworld");
+        }
+
+        [Fact]
+        public void LibraryRepublishRestoresHiddenItemForOwner()
+        {
+            string folder = Environment.GetEnvironmentVariable(
+                "ACCOUNTSERV_LIBRARY_FOLDER");
+            Directory.CreateDirectory(folder);
+            WriteLibraryItem(folder, "avatar_alice.xml",
+                "https://example.invalid/alice.bee", 0);
+            AccountServLibrary.RecordUpload("avatar_alice.xml",
+                "https://example.invalid/alice.bee", 0, "alice_01");
+            Handle("/internal/library/hide", LibraryActionBody("alice_01",
+                "avatar_alice.xml", "my item"), out int status);
+            Assert.Equal(200, status);
+
+            JsonElement list = Handle("/internal/library/list",
+                Body("actor", "alice_01"), out status);
+            JsonElement hidden = list.GetProperty("items")
+                .EnumerateArray().Single();
+            Assert.True(hidden.GetProperty("canRepublish").GetBoolean());
+            Assert.True(hidden.GetProperty("canDelete").GetBoolean());
+            Assert.False(hidden.GetProperty("canHide").GetBoolean());
+
+            Handle("/internal/library/republish",
+                LibraryActionBody("bob_01", "avatar_alice.xml", "not mine"),
+                out status);
+            Assert.Equal(403, status);
+            Assert.True(File.Exists(Path.Combine(folder, "hidden",
+                "avatar_alice.xml")));
+
+            JsonElement republished = Handle("/internal/library/republish",
+                LibraryActionBody("alice_01", "avatar_alice.xml", "back"),
+                out status);
+            Assert.Equal(200, status);
+            Assert.False(republished.GetProperty("alreadyPublished")
+                .GetBoolean());
+            Assert.False(republished.GetProperty("item")
+                .GetProperty("hidden").GetBoolean());
+            Assert.True(republished.GetProperty("item")
+                .GetProperty("canHide").GetBoolean());
+            Assert.False(republished.GetProperty("item")
+                .GetProperty("canRepublish").GetBoolean());
+            Assert.True(File.Exists(Path.Combine(folder,
+                "avatar_alice.xml")));
+            Assert.False(File.Exists(Path.Combine(folder, "hidden",
+                "avatar_alice.xml")));
+            Assert.Contains(
+                BasisNetworking.InitialData.BasisDefaultLibraryLoader
+                    .LoadedItems,
+                item => item.Url.Contains("alice.bee"));
+
+            republished = Handle("/internal/library/republish",
+                LibraryActionBody("alice_01", "avatar_alice.xml", "again"),
+                out status);
+            Assert.Equal(200, status);
+            Assert.True(republished.GetProperty("alreadyPublished")
+                .GetBoolean());
+            Assert.Single(
+                BasisNetworking.InitialData.BasisDefaultLibraryLoader
+                    .LoadedItems,
+                item => item.Url.Contains("alice.bee"));
+
+            JsonElement audit = Handle("/internal/audit/list",
+                Body("actor", "admin_01"), out status);
+            Assert.Contains(audit.GetProperty("entries").EnumerateArray(),
+                entry => entry.GetProperty("action").GetString() ==
+                         "library.republish");
+        }
+
+        [Fact]
+        public void LibraryDeleteNeedsHiddenItemAndOwner()
+        {
+            string folder = Environment.GetEnvironmentVariable(
+                "ACCOUNTSERV_LIBRARY_FOLDER");
+            Directory.CreateDirectory(folder);
+            WriteLibraryItem(folder, "prop_bob.xml",
+                "https://example.invalid/bob.bee", 2);
+            AccountServLibrary.RecordUpload("prop_bob.xml",
+                "https://example.invalid/bob.bee", 2, "bob_01");
+
+            Handle("/internal/library/delete",
+                LibraryActionBody("bob_01", "prop_bob.xml", "remove"),
+                out int status);
+            Assert.Equal(409, status);
+            Assert.True(File.Exists(Path.Combine(folder, "prop_bob.xml")));
+
+            Handle("/internal/library/hide", LibraryActionBody("bob_01",
+                "prop_bob.xml", "my item"), out status);
+            Assert.Equal(200, status);
+
+            Handle("/internal/library/delete",
+                LibraryActionBody("alice_01", "prop_bob.xml", "not mine"),
+                out status);
+            Assert.Equal(403, status);
+            Assert.True(File.Exists(Path.Combine(folder, "hidden",
+                "prop_bob.xml")));
+
+            JsonElement deleted = Handle("/internal/library/delete",
+                LibraryActionBody("bob_01", "prop_bob.xml", "remove"),
+                out status);
+            Assert.Equal(200, status);
+            Assert.True(deleted.GetProperty("ok").GetBoolean());
+            Assert.False(File.Exists(Path.Combine(folder, "prop_bob.xml")));
+            Assert.False(File.Exists(Path.Combine(folder, "hidden",
+                "prop_bob.xml")));
+            Assert.Empty(Directory.GetFiles(Path.Combine(folder, "hidden")));
+
+            JsonElement list = Handle("/internal/library/list",
+                Body("actor", "bob_01"), out status);
+            Assert.Empty(list.GetProperty("items").EnumerateArray());
+            string state = File.ReadAllText(Environment.GetEnvironmentVariable(
+                "ACCOUNTSERV_LIBRARY_STATE_PATH"));
+            Assert.DoesNotContain("prop_bob.xml", state);
+
+            Handle("/internal/library/delete",
+                LibraryActionBody("bob_01", "prop_bob.xml", "again"),
+                out status);
+            Assert.Equal(404, status);
+
+            JsonElement audit = Handle("/internal/audit/list",
+                Body("actor", "admin_01"), out status);
+            Assert.Contains(audit.GetProperty("entries").EnumerateArray(),
+                entry => entry.GetProperty("action").GetString() ==
+                         "library.delete");
+        }
+
+        private static Dictionary<string, object> KickBody(string actor,
+            string uuid, string reason)
+        {
+            var body = new Dictionary<string, object>
+            {
+                ["actor"] = actor,
+                ["uuid"] = uuid,
+            };
+            if (reason != null)
+                body["reason"] = reason;
+            return body;
+        }
+
+        private static Dictionary<string, object> MotdBody(string actor,
+            string motd, string reason)
+        {
+            return new Dictionary<string, object>
+            {
+                ["actor"] = actor,
+                ["motd"] = motd,
+                ["reason"] = reason,
+            };
+        }
+
         private static void WriteLibraryItem(string folder, string fileName,
             string url, int mode)
         {
@@ -582,7 +854,7 @@ namespace BasisAccountServ.Server.Tests
                 .LoadedItems.Add(config);
         }
 
-        private static Dictionary<string, object> LibraryHideBody(
+        private static Dictionary<string, object> LibraryActionBody(
             string actor, string id, string reason)
         {
             var body = new Dictionary<string, object>

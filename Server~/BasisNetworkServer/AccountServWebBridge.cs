@@ -131,6 +131,11 @@ namespace BasisAccountServ
             "/internal/suspensions/remove",
             "/internal/library/list",
             "/internal/library/hide",
+            "/internal/library/republish",
+            "/internal/library/delete",
+            "/internal/players/kick",
+            "/internal/motd/get",
+            "/internal/motd/set",
             "/internal/events/create",
             "/internal/events/list",
             "/internal/events/delete",
@@ -725,6 +730,16 @@ namespace BasisAccountServ
                     return HandleLibraryList(root, out status);
                 case "/internal/library/hide":
                     return HandleLibraryHide(root, out status);
+                case "/internal/library/republish":
+                    return HandleLibraryRepublish(root, out status);
+                case "/internal/library/delete":
+                    return HandleLibraryDelete(root, out status);
+                case "/internal/players/kick":
+                    return HandlePlayerKick(root, out status);
+                case "/internal/motd/get":
+                    return HandleMotdGet(root, out status);
+                case "/internal/motd/set":
+                    return HandleMotdSet(root, out status);
                 case "/internal/events/create":
                     return HandleEventCreate(root, out status);
                 case "/internal/events/list":
@@ -1949,7 +1964,9 @@ namespace BasisAccountServ
                 ["hiddenBy"] = item.HiddenBy ?? string.Empty,
                 ["hiddenUtc"] = item.HiddenUtc,
                 ["createdUtc"] = item.CreatedUtc,
-                ["canHide"] = item.CanHide
+                ["canHide"] = item.CanHide,
+                ["canRepublish"] = item.CanRepublish,
+                ["canDelete"] = item.CanDelete
             };
         }
 
@@ -2007,6 +2024,233 @@ namespace BasisAccountServ
                 ["ok"] = true,
                 ["alreadyHidden"] = alreadyHidden,
                 ["item"] = LibraryItemPayload(item)
+            });
+        }
+
+        private static bool HasLevel(string actor, int level)
+        {
+            if (AccountServPermissions.GlobalLevel(actor) >= level)
+                return true;
+            string slug = AccountServPermissions.WorldSlug;
+            return !string.IsNullOrEmpty(slug) &&
+                AccountServPermissions.EffectiveLevel(actor, slug) >= level;
+        }
+
+        private static string HandleLibraryRepublish(JsonElement root,
+            out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            string error;
+            AccountServLibrary.Item item;
+            bool alreadyPublished;
+            if (!AccountServLibrary.TryRepublish(actor, id, reason,
+                    out status, out error, out item, out alreadyPublished))
+                return ErrorJson(error ?? "Request failed.");
+            if (!alreadyPublished && !string.IsNullOrEmpty(item.OwnerAccount) &&
+                !string.Equals(item.OwnerAccount, actor,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                AddNotification(item.OwnerAccount, "library", actor,
+                    "ライブラリ項目「" + item.Name +
+                    "」が再公開されました。理由: " + reason);
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["alreadyPublished"] = alreadyPublished,
+                ["item"] = LibraryItemPayload(item)
+            });
+        }
+
+        private static string HandleLibraryDelete(JsonElement root,
+            out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string id = (GetString(root, "id") ?? string.Empty).Trim();
+            string error;
+            AccountServLibrary.Item item;
+            if (!AccountServLibrary.TryDelete(actor, id, reason, out status,
+                    out error, out item))
+                return ErrorJson(error ?? "Request failed.");
+            if (!string.IsNullOrEmpty(item.OwnerAccount) &&
+                !string.Equals(item.OwnerAccount, actor,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                AddNotification(item.OwnerAccount, "library", actor,
+                    "ライブラリ項目「" + item.Name +
+                    "」が削除されました。理由: " + reason);
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["item"] = LibraryItemPayload(item)
+            });
+        }
+
+        private static string HandlePlayerKick(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string uuid = (GetString(root, "uuid") ?? string.Empty).Trim();
+            if (uuid.Length == 0)
+            {
+                status = 400;
+                return ErrorJson("uuid is required.");
+            }
+            if (!HasLevel(actor, AccountServPermissions.ModeratorLevel))
+            {
+                status = 403;
+                return ErrorJson("Only a moderator or administrator can kick a player.");
+            }
+            string ownerUuid;
+            if (AccountServService.TryGetAccountOwnerUuid(actor, out ownerUuid) &&
+                string.Equals(ownerUuid, uuid,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                status = 403;
+                return ErrorJson("You cannot kick yourself.");
+            }
+            string result = global::BasisNetworkServer.Security
+                .BasisPlayerModeration.Kick(uuid, reason) ?? string.Empty;
+            if (result.IndexOf("protected",
+                    StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                status = 403;
+                return ErrorJson(result);
+            }
+            if (result.IndexOf("kicked",
+                    StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                status = 404;
+                return ErrorJson(result.Length > 0
+                    ? result
+                    : "Player not found.");
+            }
+            string scope = AccountServPermissions.WorldSlug ??
+                AccountServPermissions.GlobalScope;
+            AccountServPermissions.AppendAudit(actor, "player.kick", uuid,
+                scope, reason, string.Empty);
+            BNL.Log("[AccountServ] Web bridge: account '" + actor +
+                    "' kicked player " + uuid + ".");
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["uuid"] = uuid
+            });
+        }
+
+        private static string HandleMotdGet(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            if (!HasLevel(actor, AccountServPermissions.ModeratorLevel))
+            {
+                status = 403;
+                return ErrorJson("Only a moderator or administrator can read the MOTD.");
+            }
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["motd"] = NetworkServer.Configuration?.ServerMotd ??
+                    string.Empty
+            });
+        }
+
+        private static string HandleMotdSet(JsonElement root, out int status)
+        {
+            string actor;
+            if (!TryGetActor(root, out actor))
+            {
+                status = 403;
+                return ErrorJson("Actor account not found.");
+            }
+            string reason;
+            if (!TryGetReason(root, out reason))
+            {
+                status = 400;
+                return ErrorJson("reason is required (1-500 characters without control characters).");
+            }
+            string motd = GetString(root, "motd");
+            if (motd == null || motd.Length > 256 ||
+                motd.Any(c => char.IsControl(c) && c != '\n' && c != '\r'))
+            {
+                status = 400;
+                return ErrorJson("motd must be 256 characters or fewer without control characters other than line breaks.");
+            }
+            if (!HasLevel(actor, AccountServPermissions.AdminLevel))
+            {
+                status = 403;
+                return ErrorJson("Only an administrator can change the MOTD.");
+            }
+            Configuration configuration = NetworkServer.Configuration;
+            if (configuration == null)
+            {
+                status = 500;
+                return ErrorJson("Server configuration is not available.");
+            }
+            string previous = configuration.ServerMotd;
+            configuration.ServerMotd = motd;
+            try
+            {
+                configuration.SaveToXml(Configuration.GetDefaultPath());
+            }
+            catch (Exception ex)
+            {
+                configuration.ServerMotd = previous;
+                status = 500;
+                return ErrorJson("The MOTD could not be saved: " + ex.Message);
+            }
+            string scope = AccountServPermissions.WorldSlug ??
+                AccountServPermissions.GlobalScope;
+            AccountServPermissions.AppendAudit(actor, "server.motd", scope,
+                scope, reason, motd);
+            BNL.Log("[AccountServ] Web bridge: account '" + actor +
+                    "' changed the MOTD.");
+            status = 200;
+            return JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["motd"] = motd
             });
         }
 

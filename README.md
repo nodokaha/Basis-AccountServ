@@ -22,7 +22,7 @@ AccountServ uses a dedicated private client-to-server plugin-message route. It d
 - Failed-login lockout and expiring sessions
 - Assign `admin`, `moderator`, or `none` roles through Basis' existing permission groups
 - Web sign-in sessions for a trusted dashboard (12 hours by default), separated from default-library upload
-- Server-wide and per-world roles (`admin` / `moderator` / `member`), report handling, timed suspensions, an audit log, and default-library item hiding for the dashboard
+- Server-wide and per-world roles (`admin` / `moderator` / `member`), report handling, timed suspensions, player kicks, MOTD editing, an audit log, and default-library item hiding, republishing, and deletion for the dashboard
 - Equivalence credentials: a signed JWT (EdDSA, 12 hours) asserting that another DID is equivalent to an account, issued only after approval on the web dashboard, presented with DID proof of possession; federated verification through a manually maintained trust list and shadow accounts
 - Authentik (OIDC) account linking: ID tokens are verified server-side against the IdP JWKS; one Authentik subject per account. Verify the Authentik connection in your own deployment before relying on it
 - Native **Basis Settings > AccountServ** tab for account registration, authentication, session management, and operator role management; **F8** opens the same Settings tab
@@ -298,13 +298,21 @@ The rules are:
   suspension blocks Identify and web sessions on the server process
   whose `ACCOUNTSERV_WORLD_SLUG` matches the scope, and is recorded
   for the dashboard everywhere else.
-- Role changes, suspensions, report resolutions, and library hides
-  are written to the audit log with the actor, target, scope, and
-  reason. Server-wide administrators read the whole log; moderators
-  read only their own entries. Entries are kept for 90 days and
+- A moderator or administrator (server-wide, or of this world) can
+  kick a connected player, but never themselves. The MOTD is read by
+  moderators and administrators and changed only by an administrator
+  (server-wide, or of this world); it is at most 256 characters, with
+  line breaks as the only control characters allowed, and an empty
+  MOTD clears it.
+- Role changes, suspensions, report resolutions, player kicks, MOTD
+  changes, and library hides, republishes, and deletions are written
+  to the audit log with the actor, target, scope, and reason.
+  Server-wide administrators read the whole log; moderators read
+  only their own entries. Entries are kept for 90 days and
   cannot be deleted through the API.
 - The account whose role or suspension changed, and the owner of a
-  hidden library item, receive a notification.
+  library item that someone else hid, republished, or deleted,
+  receive a notification.
 
 Every operation that changes something needs a `reason`; a missing
 reason is a `400`, and missing permission is a `403`. The dashboard
@@ -322,17 +330,25 @@ what lets the dashboard call these endpoints at all.
 | `POST /internal/suspensions/list` | `{ actor }` | Active suspensions the actor may see |
 | `POST /internal/suspensions/set` | `{ actor, target, scope, hours, reason }` | Suspends an account; `hours: 0` has no expiry |
 | `POST /internal/suspensions/remove` | `{ actor, target, scope, reason }` | Ends a suspension early |
-| `POST /internal/library/list` | `{ actor }` | Default-library items: `id`, `name`, `mode`, `kind`, `url`, `ownerAccount`, `hidden`, and whether this actor `canHide` it. Hidden items are listed only for their owner and for moderators |
+| `POST /internal/library/list` | `{ actor }` | Default-library items: `id`, `name`, `mode`, `kind`, `url`, `ownerAccount`, `hidden`, and whether this actor `canHide`, `canRepublish`, or `canDelete` it. Hidden items are listed only for their owner and for moderators |
 | `POST /internal/library/hide` | `{ actor, id, reason }` | Hides an item without deleting it |
+| `POST /internal/library/republish` | `{ actor, id, reason }` | Publishes a hidden item again; `alreadyPublished: true` when it was not hidden |
+| `POST /internal/library/delete` | `{ actor, id, reason }` | Deletes a hidden item and its record; a published item is a `409` |
+| `POST /internal/players/kick` | `{ actor, uuid, reason }` | Disconnects the connected player with that UUID. Moderators and administrators only, never the actor themselves |
+| `POST /internal/motd/get` | `{ actor }` | `{ motd }`, the current server MOTD. Moderators and administrators only |
+| `POST /internal/motd/set` | `{ actor, motd, reason }` | Sets the server MOTD (256 characters at most, empty clears it) and saves the server configuration. Administrators only |
 
 Uploads through `/internal/add` record the uploading account as the
 item owner. Hiding moves the item file into the `hidden` folder
 inside the library folder, removes it from the list sent to clients,
-and broadcasts the updated list; the file stays on disk. The owner
-can hide their own item; anyone else's item needs a moderator or
-administrator. Items uploaded before owner recording existed have
-`ownerAccount: null` and only a moderator or administrator can hide
-them.
+and broadcasts the updated list; the file stays on disk.
+Republishing moves it back, adds it to the list sent to clients, and
+broadcasts the updated list. Deleting removes the file and its
+record, and only a hidden item can be deleted. The owner can hide,
+republish, and delete their own item; anyone else's item needs a
+moderator or administrator. Items uploaded before owner recording
+existed have `ownerAccount: null` and only a moderator or
+administrator can hide, republish, or delete them.
 
 Roles in this ledger are synchronized with this world's
 `permissions.xml` groups (`admin` and `moderator`) for the account's

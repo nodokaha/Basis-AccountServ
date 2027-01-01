@@ -31,6 +31,8 @@ namespace BasisAccountServ
             public DateTime? HiddenUtc;
             public DateTime CreatedUtc;
             public bool CanHide;
+            public bool CanRepublish;
+            public bool CanDelete;
         }
 
         private sealed class RegistryEntry
@@ -123,8 +125,10 @@ namespace BasisAccountServ
                         SameAccount(item.OwnerAccount, actor))
                     .Select(item =>
                     {
-                        item.CanHide = !item.Hidden &&
-                            CanHide(actor, item, moderator);
+                        bool canManage = CanManage(actor, item, moderator);
+                        item.CanHide = !item.Hidden && canManage;
+                        item.CanRepublish = item.Hidden && canManage;
+                        item.CanDelete = item.Hidden && canManage;
                         return item;
                     })
                     .OrderBy(item => item.Hidden)
@@ -159,7 +163,7 @@ namespace BasisAccountServ
                     return false;
                 }
                 bool moderator = IsModerator(actor);
-                if (!CanHide(actor, item, moderator))
+                if (!CanManage(actor, item, moderator))
                 {
                     status = 403;
                     error = string.IsNullOrEmpty(item.OwnerAccount)
@@ -243,6 +247,8 @@ namespace BasisAccountServ
                 item.HiddenBy = actor;
                 item.HiddenUtc = entry.HiddenUtc;
                 item.CanHide = false;
+                item.CanRepublish = true;
+                item.CanDelete = true;
                 string scope = AccountServPermissions.WorldSlug ??
                     AccountServPermissions.GlobalScope;
                 AccountServPermissions.AppendAudit(actor, "library.hide",
@@ -252,6 +258,253 @@ namespace BasisAccountServ
                     scope, reason, item.Id + " " + item.Url);
                 BNL.Log("[AccountServ] Library: account '" + actor +
                         "' hid item " + item.Id + ".");
+                return true;
+            }
+        }
+
+        internal static bool TryRepublish(string actor, string id,
+            string reason, out int status, out string error, out Item item,
+            out bool alreadyPublished)
+        {
+            status = 200;
+            error = null;
+            item = null;
+            alreadyPublished = false;
+            if (!IsValidId(id))
+            {
+                status = 400;
+                error = "id must be a library item id from /internal/library/list.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureLoadedLocked();
+                item = ScanLocked().FirstOrDefault(i => i.Id == id);
+                if (item == null)
+                {
+                    status = 404;
+                    error = "Library item not found.";
+                    return false;
+                }
+                bool moderator = IsModerator(actor);
+                if (!CanManage(actor, item, moderator))
+                {
+                    status = 403;
+                    error = string.IsNullOrEmpty(item.OwnerAccount)
+                        ? "This item has no recorded owner, so only a moderator or administrator can republish it."
+                        : "Only the owner, a moderator or an administrator can republish this item.";
+                    return false;
+                }
+                if (!item.Hidden)
+                {
+                    alreadyPublished = true;
+                    return true;
+                }
+                string folder = LibraryFolder();
+                string source = Path.Combine(folder, "hidden", item.Id);
+                string destination = Path.Combine(folder, item.Id);
+                BasisDefaultLibraryConfiguration config;
+                try
+                {
+                    var serializer = new XmlSerializer(
+                        typeof(BasisDefaultLibraryConfiguration));
+                    using (var reader = new StreamReader(source))
+                        config = (BasisDefaultLibraryConfiguration)
+                            serializer.Deserialize(reader);
+                }
+                catch (Exception ex)
+                {
+                    status = 500;
+                    error = "The library item could not be republished: " +
+                            ex.Message;
+                    return false;
+                }
+                if (config == null || string.IsNullOrEmpty(config.Url))
+                {
+                    status = 500;
+                    error = "The library item could not be republished.";
+                    return false;
+                }
+                try
+                {
+                    Directory.CreateDirectory(folder);
+                    if (File.Exists(destination))
+                        File.Delete(destination);
+                    File.Move(source, destination);
+                }
+                catch (Exception ex)
+                {
+                    status = 500;
+                    error = "The library item could not be republished: " +
+                            ex.Message;
+                    return false;
+                }
+                int itemMode = item.Mode;
+                string itemUrl = item.Url;
+                bool loadedAdded = !BasisDefaultLibraryLoader.LoadedItems
+                    .Any(c => c != null && c.Mode == itemMode &&
+                        string.Equals(c.Url, itemUrl,
+                            StringComparison.OrdinalIgnoreCase));
+                if (loadedAdded)
+                    BasisDefaultLibraryLoader.LoadedItems.Add(config);
+                RegistryEntry entry = FindLocked(item.Id);
+                bool added = false;
+                if (entry == null)
+                {
+                    entry = new RegistryEntry
+                    {
+                        Id = item.Id,
+                        Url = item.Url,
+                        Mode = item.Mode,
+                        OwnerAccount = item.OwnerAccount ?? string.Empty,
+                        CreatedUtc = item.CreatedUtc
+                    };
+                    Registry.Add(entry);
+                    added = true;
+                }
+                bool previousHidden = entry.Hidden;
+                string previousHiddenBy = entry.HiddenBy;
+                DateTime? previousHiddenUtc = entry.HiddenUtc;
+                string previousReason = entry.HideReason;
+                entry.Hidden = false;
+                entry.HiddenBy = string.Empty;
+                entry.HiddenUtc = null;
+                entry.HideReason = string.Empty;
+                if (!SaveStateLocked())
+                {
+                    entry.Hidden = previousHidden;
+                    entry.HiddenBy = previousHiddenBy;
+                    entry.HiddenUtc = previousHiddenUtc;
+                    entry.HideReason = previousReason;
+                    if (added)
+                        Registry.Remove(entry);
+                    try { File.Move(destination, source); }
+                    catch { }
+                    if (loadedAdded)
+                        BasisDefaultLibraryLoader.LoadedItems.Remove(config);
+                    BasisNetworkServerLibrary.BroadcastLibraryToAll();
+                    status = 500;
+                    error = "The library item could not be republished.";
+                    return false;
+                }
+                BasisNetworkServerLibrary.BroadcastLibraryToAll();
+                item.Hidden = false;
+                item.HiddenBy = string.Empty;
+                item.HiddenUtc = null;
+                item.CanHide = true;
+                item.CanRepublish = false;
+                item.CanDelete = false;
+                string scope = AccountServPermissions.WorldSlug ??
+                    AccountServPermissions.GlobalScope;
+                AccountServPermissions.AppendAudit(actor, "library.republish",
+                    string.IsNullOrEmpty(item.OwnerAccount)
+                        ? item.Id
+                        : item.OwnerAccount,
+                    scope, reason, item.Id + " " + item.Url);
+                BNL.Log("[AccountServ] Library: account '" + actor +
+                        "' republished item " + item.Id + ".");
+                return true;
+            }
+        }
+
+        internal static bool TryDelete(string actor, string id, string reason,
+            out int status, out string error, out Item item)
+        {
+            status = 200;
+            error = null;
+            item = null;
+            if (!IsValidId(id))
+            {
+                status = 400;
+                error = "id must be a library item id from /internal/library/list.";
+                return false;
+            }
+            lock (Gate)
+            {
+                EnsureLoadedLocked();
+                item = ScanLocked().FirstOrDefault(i => i.Id == id);
+                if (item == null)
+                {
+                    status = 404;
+                    error = "Library item not found.";
+                    return false;
+                }
+                bool moderator = IsModerator(actor);
+                if (!CanManage(actor, item, moderator))
+                {
+                    status = 403;
+                    error = string.IsNullOrEmpty(item.OwnerAccount)
+                        ? "This item has no recorded owner, so only a moderator or administrator can delete it."
+                        : "Only the owner, a moderator or an administrator can delete this item.";
+                    return false;
+                }
+                if (!item.Hidden)
+                {
+                    status = 409;
+                    error = "Only a hidden library item can be deleted. Hide it first.";
+                    return false;
+                }
+                string source = Path.Combine(LibraryFolder(), "hidden",
+                    item.Id);
+                string temporary = source + ".deleting-" +
+                    Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.Move(source, temporary);
+                }
+                catch (Exception ex)
+                {
+                    status = 500;
+                    error = "The library item could not be deleted: " +
+                            ex.Message;
+                    return false;
+                }
+                int itemMode = item.Mode;
+                string itemUrl = item.Url;
+                BasisDefaultLibraryConfiguration loaded =
+                    BasisDefaultLibraryLoader.LoadedItems
+                        .FirstOrDefault(c => c != null && c.Mode == itemMode &&
+                            string.Equals(c.Url, itemUrl,
+                                StringComparison.OrdinalIgnoreCase));
+                if (loaded != null)
+                    BasisDefaultLibraryLoader.LoadedItems.Remove(loaded);
+                RegistryEntry entry = FindLocked(item.Id);
+                int entryIndex = entry == null ? -1 : Registry.IndexOf(entry);
+                if (entry != null)
+                    Registry.Remove(entry);
+                if (!SaveStateLocked())
+                {
+                    if (entry != null)
+                        Registry.Insert(entryIndex, entry);
+                    try { File.Move(temporary, source); }
+                    catch { }
+                    if (loaded != null)
+                        BasisDefaultLibraryLoader.LoadedItems.Add(loaded);
+                    BasisNetworkServerLibrary.BroadcastLibraryToAll();
+                    status = 500;
+                    error = "The library item could not be deleted.";
+                    return false;
+                }
+                try { File.Delete(temporary); }
+                catch (Exception ex)
+                {
+                    BNL.LogError("[AccountServ] Library: deleted item file " +
+                                 temporary + " could not be removed: " +
+                                 ex.Message);
+                }
+                BasisNetworkServerLibrary.BroadcastLibraryToAll();
+                item.CanHide = false;
+                item.CanRepublish = false;
+                item.CanDelete = false;
+                string scope = AccountServPermissions.WorldSlug ??
+                    AccountServPermissions.GlobalScope;
+                AccountServPermissions.AppendAudit(actor, "library.delete",
+                    string.IsNullOrEmpty(item.OwnerAccount)
+                        ? item.Id
+                        : item.OwnerAccount,
+                    scope, reason, item.Id + " " + item.Url);
+                BNL.Log("[AccountServ] Library: account '" + actor +
+                        "' deleted item " + item.Id + ".");
                 return true;
             }
         }
@@ -267,7 +520,7 @@ namespace BasisAccountServ
                     AccountServPermissions.ModeratorLevel;
         }
 
-        private static bool CanHide(string actor, Item item, bool moderator)
+        private static bool CanManage(string actor, Item item, bool moderator)
         {
             return moderator ||
                 (!string.IsNullOrEmpty(item.OwnerAccount) &&

@@ -17,14 +17,72 @@ namespace Basis.Network.Core
 
 namespace Basis.Network.Core
 {
-    public static class Configuration
-    {
-        public static string DefaultLibraryFolderName => "config";
-    }
-
     public static class BasisNetworkServerLibrary
     {
         public static void BroadcastLibraryToAll() { }
+    }
+}
+
+public sealed class Configuration
+{
+    public const string DefaultLibraryFolderName = "defaultlibrary";
+    public const string ConfigFolderName = "config";
+
+    public string ServerMotd = string.Empty;
+
+    public static string DefaultPathForTests;
+
+    public static string GetDefaultPath()
+    {
+        return DefaultPathForTests ?? Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory, ConfigFolderName,
+            "config.xml");
+    }
+
+    public void SaveToXml(string path)
+    {
+        string directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+        File.WriteAllText(path, ServerMotd ?? string.Empty);
+    }
+}
+
+public static class NetworkServer
+{
+    public static Configuration Configuration;
+}
+
+namespace BasisNetworkServer.Security
+{
+    public static class BasisPlayerModeration
+    {
+        public sealed class KickRecord
+        {
+            public string Uuid;
+            public string Reason;
+        }
+
+        public static readonly List<KickRecord> Kicks =
+            new List<KickRecord>();
+
+        public static Func<string, string, string> KickHandlerForTests;
+
+        public static string Kick(string uuid, string reason)
+        {
+            lock (Kicks)
+                Kicks.Add(new KickRecord { Uuid = uuid, Reason = reason });
+            return KickHandlerForTests != null
+                ? KickHandlerForTests(uuid, reason)
+                : "kicked";
+        }
+
+        public static void ResetForTests()
+        {
+            lock (Kicks)
+                Kicks.Clear();
+            KickHandlerForTests = null;
+        }
     }
 }
 
