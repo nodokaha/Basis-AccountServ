@@ -22,6 +22,7 @@ AccountServ uses a dedicated private client-to-server plugin-message route. It d
 - Failed-login lockout and expiring sessions
 - Assign `admin`, `moderator`, or `none` roles through Basis' existing permission groups
 - Web sign-in sessions for a trusted dashboard (12 hours by default), separated from default-library upload
+- Server-wide and per-world roles (`admin` / `moderator` / `member`), report handling, timed suspensions, player kicks, MOTD editing, an audit log, and default-library item hiding, republishing, and deletion for the dashboard
 - Equivalence credentials: a signed JWT (EdDSA, 12 hours) asserting that another DID is equivalent to an account, issued only after approval on the web dashboard, presented with DID proof of possession; federated verification through a manually maintained trust list and shadow accounts
 - Authentik (OIDC) account linking: ID tokens are verified server-side against the IdP JWKS; one Authentik subject per account. Verify the Authentik connection in your own deployment before relying on it
 - Native **Basis Settings > AccountServ** tab for account registration, authentication, session management, and operator role management; **F8** opens the same Settings tab
@@ -228,6 +229,12 @@ It is disabled by default and configured through environment variables only:
 | `ACCOUNTSERV_OIDC_ISSUER` / `ACCOUNTSERV_OIDC_AUDIENCE` | *(unset)* | Expected Authentik ID-token issuer and audience; required for OIDC linking |
 | `ACCOUNTSERV_OIDC_JWKS_URL` | *(unset)* | IdP JWKS endpoint used to verify ID tokens server-side |
 | `ACCOUNTSERV_OIDC_JWKS_JSON` | *(unset)* | Inline JWKS instead of a URL (internal tests) |
+| `ACCOUNTSERV_ADMIN_ACCOUNTS` | *(unset)* | Comma-separated account names that are server-wide administrators. This is how the first administrator is made; the web dashboard cannot create one. Removing an account from this list and restarting removes that administrator role |
+| `ACCOUNTSERV_WORLD_SLUG` | *(unset)* | Slug of the world this server process runs (for example `sankaku`). A suspension for this slug blocks Identify and web sessions on this process. Set it on every world server |
+| `ACCOUNTSERV_PERMISSION_STATE_PATH` | `accountserv-permissions.json` next to the account database | Role and suspension ledger |
+| `ACCOUNTSERV_AUDIT_STATE_PATH` | `accountserv-audit.jsonl` next to the account database | Audit log, one JSON entry per line, kept for 90 days |
+| `ACCOUNTSERV_LIBRARY_STATE_PATH` | `accountserv-library.json` next to the account database | Default-library item records: owner account and hidden state |
+| `ACCOUNTSERV_LIBRARY_FOLDER` | `defaultlibrary` next to the server executable | Default-library folder. Set this only when the library folder has been moved from its usual place |
 
 Every `/internal/*` request must carry the shared secret in the
 `X-Bridge-Secret` header (compared in constant time; a missing or wrong
@@ -256,6 +263,115 @@ through this route by anyone else. Web sessions are stored in
 `accountserv-web-sessions.json` next to the account database (token hashes
 only), so a server restart does not sign everyone out. Upload tickets and
 challenges are short-lived and held in memory only.
+
+### Roles, reports, suspensions, and the audit log
+
+Roles belong to AccountServ accounts. There are three roles —
+`admin`, `moderator`, and `member` — held server-wide (scope `"*"`) or
+per world (scope is the world slug). The stronger of the server-wide
+role and the world role decides what an account may do in that world.
+
+Set the first server-wide administrator before starting the server:
+
+```yaml
+environment:
+  ACCOUNTSERV_ADMIN_ACCOUNTS: "your_account_name"
+  ACCOUNTSERV_WORLD_SLUG: "sankaku"
+```
+
+The rules are:
+
+- Only an administrator of a scope can grant or revoke roles in that
+  scope, and only roles below their own. An `admin` role is therefore
+  granted through `ACCOUNTSERV_ADMIN_ACCOUNTS`, not through the API.
+  Setting `member` revokes the stored role in that scope.
+- Nobody can remove their own administrator role, and the last
+  server-wide administrator cannot be removed.
+- Reports are read and resolved by server-wide moderators and
+  administrators.
+- A suspension has a scope and a length in hours (`0` means no
+  expiry; `1` and `24` are the usual choices). A server-wide
+  suspension needs a server-wide administrator; a world suspension
+  needs a moderator or administrator of that world. Expired
+  suspensions end by themselves. A server-wide suspension blocks
+  Identify and web sessions on every AccountServ server. A world
+  suspension blocks Identify and web sessions on the server process
+  whose `ACCOUNTSERV_WORLD_SLUG` matches the scope, and is recorded
+  for the dashboard everywhere else.
+- A moderator or administrator (server-wide, or of this world) can
+  kick a connected player, but never themselves. The MOTD is read by
+  moderators and administrators and changed only by an administrator
+  (server-wide, or of this world); it is at most 256 characters, with
+  line breaks as the only control characters allowed, and an empty
+  MOTD clears it.
+- Role changes, suspensions, report resolutions, player kicks, MOTD
+  changes, and library hides, republishes, and deletions are written
+  to the audit log with the actor, target, scope, and reason.
+  Server-wide administrators read the whole log; moderators read
+  only their own entries. Entries are kept for 90 days and
+  cannot be deleted through the API.
+- The account whose role or suspension changed, and the owner of a
+  library item that someone else hid, republished, or deleted,
+  receive a notification.
+
+Every operation that changes something needs a `reason`; a missing
+reason is a `400`, and missing permission is a `403`. The dashboard
+supplies `actor` from its signed-in session; the bridge secret is
+what lets the dashboard call these endpoints at all.
+
+| Endpoint | Request JSON | Result |
+|---|---|---|
+| `POST /internal/roles/get` | `{ account }` | `{ account, global, worlds }` with the stored role per world slug |
+| `POST /internal/roles/list` | `{ actor }` | Every stored role plus the environment administrators (`source: "environment"`). Moderators and administrators only |
+| `POST /internal/roles/set` | `{ actor, target, scope, role, reason }` | Grants `moderator`, or revokes with `member` |
+| `POST /internal/reports/list` | `{ actor }` | Reports, newest first, each with `status` `open` or `resolved` |
+| `POST /internal/reports/resolve` | `{ actor, id, reason }` | Marks a report resolved |
+| `POST /internal/audit/list` | `{ actor }` | Audit entries, newest first |
+| `POST /internal/suspensions/list` | `{ actor }` | Active suspensions the actor may see |
+| `POST /internal/suspensions/set` | `{ actor, target, scope, hours, reason }` | Suspends an account; `hours: 0` has no expiry |
+| `POST /internal/suspensions/remove` | `{ actor, target, scope, reason }` | Ends a suspension early |
+| `POST /internal/library/list` | `{ actor }` | Default-library items: `id`, `name`, `mode`, `kind`, `url`, `ownerAccount`, `hidden`, and whether this actor `canHide`, `canRepublish`, or `canDelete` it. Hidden items are listed only for their owner and for moderators |
+| `POST /internal/library/hide` | `{ actor, id, reason }` | Hides an item without deleting it |
+| `POST /internal/library/republish` | `{ actor, id, reason }` | Publishes a hidden item again; `alreadyPublished: true` when it was not hidden |
+| `POST /internal/library/delete` | `{ actor, id, reason }` | Deletes a hidden item and its record; a published item is a `409` |
+| `POST /internal/players/kick` | `{ actor, uuid, reason }` | Disconnects the connected player with that UUID. Moderators and administrators only, never the actor themselves |
+| `POST /internal/motd/get` | `{ actor }` | `{ motd }`, the current server MOTD. Moderators and administrators only |
+| `POST /internal/motd/set` | `{ actor, motd, reason }` | Sets the server MOTD (256 characters at most, empty clears it) and saves the server configuration. Administrators only |
+
+Uploads through `/internal/add` record the uploading account as the
+item owner. Hiding moves the item file into the `hidden` folder
+inside the library folder, removes it from the list sent to clients,
+and broadcasts the updated list; the file stays on disk.
+Republishing moves it back, adds it to the list sent to clients, and
+broadcasts the updated list. Deleting removes the file and its
+record, and only a hidden item can be deleted. The owner can hide,
+republish, and delete their own item; anyone else's item needs a
+moderator or administrator. Items uploaded before owner recording
+existed have `ownerAccount: null` and only a moderator or
+administrator can hide, republish, or delete them.
+
+Roles in this ledger are synchronized with this world's
+`permissions.xml` groups (`admin` and `moderator`) for the account's
+owner DID:
+
+- A role change on the web is written to this world's groups at once.
+  A server-wide role applies to every world that runs AccountServ with
+  its own `ACCOUNTSERV_WORLD_SLUG`; a role for another world is not
+  written by this process.
+- At startup, groups already in `permissions.xml` are imported into
+  the ledger as roles for this world. Hand edits to the file are
+  picked up at the next restart; do not edit it while the server is
+  running, because Basis keeps the groups in memory and saves them
+  back.
+- When the ledger and `permissions.xml` disagree, the higher role
+  wins, so an upgrade never removes an administrator. Lowering a
+  role is done from the web, or by removing the group for a role that
+  was imported from `permissions.xml`.
+- Accounts named in `ACCOUNTSERV_ADMIN_ACCOUNTS` are web
+  administrators only and are not written to `permissions.xml`.
+- Set `ACCOUNTSERV_PERMISSIONS_XML_SYNC=0` to turn synchronization
+  off. Without `ACCOUNTSERV_WORLD_SLUG`, synchronization does not
+  run.
 
 ### Equivalence credentials
 

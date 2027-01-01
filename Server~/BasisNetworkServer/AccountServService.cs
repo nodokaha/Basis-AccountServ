@@ -217,6 +217,12 @@ namespace BasisAccountServ
                     return false;
                 }
 
+                if (AccountServPermissions.IsLoginSuspended(account.Name))
+                {
+                    error = "This account is suspended.";
+                    return false;
+                }
+
                 byte[] nonce = new byte[32];
                 using (RandomNumberGenerator random = RandomNumberGenerator.Create())
                     random.GetBytes(nonce);
@@ -323,6 +329,12 @@ namespace BasisAccountServ
                     return false;
                 }
 
+                if (AccountServPermissions.IsLoginSuspended(account.Name))
+                {
+                    error = "This account is suspended.";
+                    return false;
+                }
+
                 Failures.Remove(uuid);
                 Sessions[uuid] = NewSession(account.Name);
                 return true;
@@ -343,7 +355,8 @@ namespace BasisAccountServ
                     Sessions.Remove(uuid);
                     return false;
                 }
-                return true;
+                return !AccountServPermissions.IsLoginSuspended(
+                    session.AccountName);
             }
         }
 
@@ -360,6 +373,9 @@ namespace BasisAccountServ
                     Sessions.Remove(uuid);
                     return null;
                 }
+                if (AccountServPermissions.IsLoginSuspended(
+                        session.AccountName))
+                    return null;
                 return session.AccountName;
             }
         }
